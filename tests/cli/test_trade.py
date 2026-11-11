@@ -226,6 +226,33 @@ class TestTradeExecute:
         assert "Invalid input" in result.output
         assert fake.tp_attached is not None
 
+    def test_exact_price_tpsl_attached_as_typed(
+        self, trade_db: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """'@1.1050' / '@1.0970' attach those prices, at full precision."""
+        fake = FakeFullClient()
+        result = self._invoke(monkeypatch, fake, "@1.1050\n@1.0970\ny\n\n\n")
+        assert result.exit_code == 0, result.output
+        assert fake.tp_attached == "1.10500"
+        assert fake.sl_attached == "1.09700"
+        assert "TP: 1.10500" in result.output
+        assert "SL: 1.09700" in result.output
+
+    def test_exact_price_on_wrong_side_reprompts(
+        self, trade_db: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A long's TP below entry (ask 1.10010) or SL above it re-prompts."""
+        fake = FakeFullClient()
+        # bad TP, good TP, bad SL, good SL, confirm=y, note/tags skip
+        result = self._invoke(
+            monkeypatch, fake, "@1.0950\n@1.1050\n@1.1050\n@1.0970\ny\n\n\n"
+        )
+        assert result.exit_code == 0, result.output
+        assert "long take-profit must be above entry 1.10010" in result.output
+        assert "long stop-loss must be below entry 1.10010" in result.output
+        assert fake.tp_attached == "1.10500"
+        assert fake.sl_attached == "1.09700"
+
     def test_percent_return_tpsl_format_accepted(
         self, trade_db: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1024,6 +1051,18 @@ class TestTradeLimit:
         assert "Limit order #88888 placed at 1.09860 (GTC)" in result.output
         assert "Take-profit 1.10360 will be set when it fills" in result.output
         assert "Stop-loss 1.09560 will be set when it fills" in result.output
+
+    def test_exact_price_sl_is_checked_against_the_limit(
+        self, trade_db: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An SL below the ask but above the limit entry is still rejected."""
+        fake = FakeFullClient()
+        # limit 15 pips (1.09860), skip TP, SL above the limit, then below it,
+        # confirm=y, note/tags skip
+        result = self._invoke(monkeypatch, fake, "15\n\n@1.0990\n@1.0950\ny\n\n\n")
+        assert result.exit_code == 0, result.output
+        assert "long stop-loss must be below entry 1.09860" in result.output
+        assert fake.limit_orders[0]["stop_loss_price"] == Decimal("1.09500")
 
     def test_short_limit_sends_negative_units(
         self, trade_db: Path, monkeypatch: pytest.MonkeyPatch
@@ -2432,6 +2471,17 @@ class TestTradeMultiAccount:
         assert fakes["alpha"].order_placed
         assert fakes["beta"].order_placed
 
+    def test_exact_price_tpsl_on_every_account(
+        self, multi_db: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Without --opposite an exact price is the same level on every account."""
+        fakes = {"alpha": self._fake("alpha-acct"), "beta": self._fake("beta-acct")}
+        result = self._invoke(monkeypatch, fakes, "@1.1050\n@1.0970\ny\n\n\n")
+        assert result.exit_code == 0, result.output
+        for fake in fakes.values():
+            assert fake.tp_attached == "1.10500"
+            assert fake.sl_attached == "1.09700"
+
     def test_invalid_retry_choice_then_retry_succeeds(
         self, multi_db: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -2683,6 +2733,33 @@ class TestTradeMultiOpposite:
         # its entry — mirrored around each account's own entry price.
         assert Decimal(alpha.tp_attached) > Decimal("1.10010")
         assert Decimal(beta.tp_attached) < Decimal("1.09990")
+
+    def test_exact_price_rejected_with_opposite(
+        self, multi_db: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """One price can't be a TP for both a long and a short, so @price is
+        refused (and not offered) when the group has --opposite accounts."""
+        fakes = {"alpha": self._fake("alpha-acct"), "beta": self._fake("beta-acct")}
+        # @price TP refused, then 50 pips; @price SL refused, then skip (no
+        # ATR candles here, so Enter skips the SL).
+        result = self._invoke(
+            monkeypatch,
+            fakes,
+            "@1.1050\n50\n@1.0970\n\n",
+            [
+                "trade",
+                "EUR_USD",
+                "long",
+                "--multi",
+                "grp",
+                "--opposite",
+                "beta",
+                "--dry-run",
+            ],
+        )
+        assert result.exit_code == 0, result.output
+        assert result.output.count("an exact price can't be used with --opposite") == 2
+        assert "@price" not in result.output
 
 
 class TestTradeMultiTrail:

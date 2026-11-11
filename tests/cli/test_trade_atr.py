@@ -15,8 +15,13 @@ from frmj import services
 from frmj.accounts import add_account, add_group_member, set_active_account
 from frmj.app import get_db
 from frmj.cli import app
-from frmj.cli._trade_helpers import _parse_atr_multiple, _prompt_stop_loss
+from frmj.cli._trade_helpers import (
+    ExactPriceCheck,
+    _parse_atr_multiple,
+    _prompt_stop_loss,
+)
 from frmj.domain.pricing import TPSLKind, TPSLSpec
+from frmj.domain.sizing import Direction, InstrumentSpec
 
 from .conftest import _config_all_accounts, FakeFullClient, _atr_candles
 
@@ -101,6 +106,21 @@ class TestParseAtrMultiple:
             _parse_atr_multiple(raw)
 
 
+# A long entered at 1.10000 on EUR_USD, for the @price stop-loss tests.
+_LONG_AT_1_10 = ExactPriceCheck(
+    entry_price=Decimal("1.10000"),
+    direction=Direction.LONG,
+    spec=InstrumentSpec(
+        name="EUR_USD",
+        pip_location=-4,
+        margin_rate=Decimal("0.02"),
+        min_units=1,
+        units_increment=1,
+        display_precision=5,
+    ),
+)
+
+
 def _feed_prompts(monkeypatch: pytest.MonkeyPatch, answers: list[str]) -> list[str]:
     """Answer successive ``typer.prompt`` calls with *answers*; return the
     prompt texts shown."""
@@ -118,7 +138,9 @@ def _feed_prompts(monkeypatch: pytest.MonkeyPatch, answers: list[str]) -> list[s
 class TestPromptStopLoss:
     def test_enter_takes_atr_default(self, monkeypatch: pytest.MonkeyPatch) -> None:
         shown = _feed_prompts(monkeypatch, [""])
-        spec, multiple = _prompt_stop_loss("Stop-loss", Decimal("41.6"), Decimal("1.5"))
+        spec, multiple = _prompt_stop_loss(
+            "Stop-loss", Decimal("41.6"), Decimal("1.5"), price_check=None
+        )
         assert spec == TPSLSpec(kind=TPSLKind.PIPS, value=Decimal("62.40"))
         assert multiple == Decimal("1.5")
         assert "Enter = 1.5x ATR = 62.4p" in shown[0]
@@ -126,23 +148,31 @@ class TestPromptStopLoss:
     @pytest.mark.parametrize("raw", ["-", "none", "NONE"])
     def test_dash_skips(self, monkeypatch: pytest.MonkeyPatch, raw: str) -> None:
         _feed_prompts(monkeypatch, [raw])
-        assert _prompt_stop_loss("SL", Decimal("40"), Decimal("1.5")) == (None, None)
+        assert _prompt_stop_loss(
+            "SL", Decimal("40"), Decimal("1.5"), price_check=None
+        ) == (None, None)
 
     def test_inline_multiple(self, monkeypatch: pytest.MonkeyPatch) -> None:
         _feed_prompts(monkeypatch, ["2x"])
-        spec, multiple = _prompt_stop_loss("SL", Decimal("40"), Decimal("1.5"))
+        spec, multiple = _prompt_stop_loss(
+            "SL", Decimal("40"), Decimal("1.5"), price_check=None
+        )
         assert spec == TPSLSpec(kind=TPSLKind.PIPS, value=Decimal("80"))
         assert multiple == Decimal("2")
 
     def test_pips_is_manual(self, monkeypatch: pytest.MonkeyPatch) -> None:
         _feed_prompts(monkeypatch, ["35"])
-        spec, multiple = _prompt_stop_loss("SL", Decimal("40"), Decimal("1.5"))
+        spec, multiple = _prompt_stop_loss(
+            "SL", Decimal("40"), Decimal("1.5"), price_check=None
+        )
         assert spec == TPSLSpec(kind=TPSLKind.PIPS, value=Decimal("35"))
         assert multiple is None
 
     def test_percent_is_manual(self, monkeypatch: pytest.MonkeyPatch) -> None:
         _feed_prompts(monkeypatch, ["5%"])
-        spec, multiple = _prompt_stop_loss("SL", Decimal("40"), Decimal("1.5"))
+        spec, multiple = _prompt_stop_loss(
+            "SL", Decimal("40"), Decimal("1.5"), price_check=None
+        )
         assert spec == TPSLSpec(kind=TPSLKind.PERCENT_RETURN, value=Decimal("0.05"))
         assert multiple is None
 
@@ -150,15 +180,53 @@ class TestPromptStopLoss:
         self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
     ) -> None:
         shown = _feed_prompts(monkeypatch, ["0x", "abc", "2x"])
-        _, multiple = _prompt_stop_loss("SL", Decimal("40"), Decimal("1.5"))
+        _, multiple = _prompt_stop_loss(
+            "SL", Decimal("40"), Decimal("1.5"), price_check=None
+        )
         assert multiple == Decimal("2")
         assert len(shown) == 3
         assert "Invalid input" in capsys.readouterr().out
 
+    def test_exact_price_is_manual(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """'@price' overrides the ATR default and isn't tagged as ATR-based."""
+        shown = _feed_prompts(monkeypatch, ["@1.0950"])
+        spec, multiple = _prompt_stop_loss(
+            "SL", Decimal("40"), Decimal("1.5"), price_check=_LONG_AT_1_10
+        )
+        assert spec == TPSLSpec(kind=TPSLKind.PRICE, value=Decimal("1.0950"))
+        assert multiple is None
+        assert "@price" in shown[0]
+
+    def test_exact_price_on_wrong_side_reprompts(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        shown = _feed_prompts(monkeypatch, ["@1.1050", "@1.0950"])
+        spec, _ = _prompt_stop_loss(
+            "SL", Decimal("40"), Decimal("1.5"), price_check=_LONG_AT_1_10
+        )
+        assert spec == TPSLSpec(kind=TPSLKind.PRICE, value=Decimal("1.0950"))
+        assert len(shown) == 2
+        assert "long stop-loss must be below entry 1.10000" in capsys.readouterr().out
+
+    def test_exact_price_refused_without_check(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """No price check (--opposite) refuses @price and doesn't offer it."""
+        shown = _feed_prompts(monkeypatch, ["@1.0950", "2x"])
+        _, multiple = _prompt_stop_loss(
+            "SL", Decimal("40"), Decimal("1.5"), price_check=None
+        )
+        assert multiple == Decimal("2")
+        assert "@price" not in shown[0]
+        assert "--opposite" in capsys.readouterr().out
+
     def test_no_atr_enter_skips(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Without an ATR the prompt is the old one: Enter means no stop."""
         shown = _feed_prompts(monkeypatch, [""])
-        assert _prompt_stop_loss("SL", None, Decimal("1.5")) == (None, None)
+        assert _prompt_stop_loss("SL", None, Decimal("1.5"), price_check=None) == (
+            None,
+            None,
+        )
         assert "ATR" not in shown[0]
 
 

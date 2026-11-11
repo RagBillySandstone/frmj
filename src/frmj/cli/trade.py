@@ -32,6 +32,7 @@ from frmj.cli._completion import (
 )
 from frmj.cli._display import _color_financing_pct, _daily_financing_home, _pl_str
 from frmj.cli._trade_helpers import (
+    ExactPriceCheck,
     _display_daily_atr,
     _display_exits,
     _display_risk_reward,
@@ -522,10 +523,17 @@ def trade(
         typer.echo("")
 
         # TP/SL prompts (the SL defaults to the ATR multiple when the ATR is
-        # known), then the trailing stop when --trail was given.
-        tp_spec = _prompt_tpsl("Take-profit")
+        # known), then the trailing stop when --trail was given. An @price
+        # exit is checked against this entry (the limit price with --limit).
+        price_check = ExactPriceCheck(
+            entry_price=entry_price, direction=direction, spec=spec
+        )
+        tp_spec = _prompt_tpsl("Take-profit", take_profit=True, price_check=price_check)
         sl_spec, sl_atr_multiple = _prompt_stop_loss(
-            "Stop-loss  ", daily_atr_pips, atr_config.sl_multiple
+            "Stop-loss  ",
+            daily_atr_pips,
+            atr_config.sl_multiple,
+            price_check=price_check,
         )
         trail_levels: TrailingStopLevels | None = None
         if trail:
@@ -572,9 +580,14 @@ def trade(
             if answer == "y":
                 break
             if answer == "e":
-                tp_spec = _prompt_tpsl("Take-profit (new)")
+                tp_spec = _prompt_tpsl(
+                    "Take-profit (new)", take_profit=True, price_check=price_check
+                )
                 sl_spec, sl_atr_multiple = _prompt_stop_loss(
-                    "Stop-loss   (new)", daily_atr_pips, atr_config.sl_multiple
+                    "Stop-loss   (new)",
+                    daily_atr_pips,
+                    atr_config.sl_multiple,
+                    price_check=price_check,
                 )
                 if trail:
                     trail_levels = _prompt_trailing_stop(

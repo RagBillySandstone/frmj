@@ -29,6 +29,7 @@ from frmj.app import (
 )
 from frmj.cli._display import _daily_financing_home, _pl_str
 from frmj.cli._trade_helpers import (
+    ExactPriceCheck,
     _display_daily_atr,
     _display_exits,
     _display_trail,
@@ -303,9 +304,22 @@ def _trade_multi_account(
     # compute_exit_levels flips favorable/adverse for the flipped direction,
     # so the same tp_spec/sl_spec naturally produces mirrored exit prices.
     # The ATR stop is a pip distance, so it mirrors the same way.
-    tp_spec = _prompt_tpsl("Take-profit")
+    #
+    # An exact @price is not a distance and can't be mirrored: a long's
+    # TP price would be a short's SL. So it is only accepted when every
+    # account takes the dialog's direction, and is checked against that
+    # direction's shared entry.
+    price_check: ExactPriceCheck | None = None
+    if all(plan.direction is direction for plan in plans):
+        price_check = ExactPriceCheck(
+            entry_price=entry_price, direction=direction, spec=spec
+        )
+    tp_spec = _prompt_tpsl("Take-profit", take_profit=True, price_check=price_check)
     sl_spec, sl_atr_multiple = _prompt_stop_loss(
-        "Stop-loss  ", daily_atr_pips, atr_config.sl_multiple
+        "Stop-loss  ",
+        daily_atr_pips,
+        atr_config.sl_multiple,
+        price_check=price_check,
     )
 
     def _prompt_trail_pips(label: str = "Trailing stop") -> Decimal | None:
@@ -394,9 +408,14 @@ def _trade_multi_account(
         if answer == "y":
             break
         if answer == "e":
-            tp_spec = _prompt_tpsl("Take-profit (new)")
+            tp_spec = _prompt_tpsl(
+                "Take-profit (new)", take_profit=True, price_check=price_check
+            )
             sl_spec, sl_atr_multiple = _prompt_stop_loss(
-                "Stop-loss   (new)", daily_atr_pips, atr_config.sl_multiple
+                "Stop-loss   (new)",
+                daily_atr_pips,
+                atr_config.sl_multiple,
+                price_check=price_check,
             )
             if trail:
                 trail_pips = _prompt_trail_pips("Trailing stop (new)")

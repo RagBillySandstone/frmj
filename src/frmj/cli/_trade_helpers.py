@@ -1,11 +1,12 @@
 """TP/SL prompt, parsing, and display helpers shared by ``trade.py`` and
-``_trade_multi.py`` (including the daily-ATR default stop-loss), plus the
-limit-entry prompt used by ``trade --limit`` and the trailing-stop prompt
-and display used by ``trade --trail``.
+``_trade_multi.py`` (including the daily-ATR default stop-loss and exact
+``@price`` exits), plus the limit-entry prompt used by ``trade --limit`` and
+the trailing-stop prompt and display used by ``trade --trail``.
 """
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 
 import typer
@@ -20,38 +21,106 @@ from frmj.domain.pricing import (
     TrailingStopLevels,
     compute_limit_price,
     compute_trailing_stop,
+    exact_exit_offset,
     planned_loss_home,
 )
 from frmj.domain.sizing import Direction, InstrumentSpec, PriceQuote
 
 
-def _prompt_tpsl(label: str) -> TPSLSpec | None:
+@dataclass(frozen=True, slots=True)
+class ExactPriceCheck:
+    """What an ``@price`` TP/SL is checked against at the prompt.
+
+    The prompts take ``ExactPriceCheck | None``: ``None`` means exact prices
+    aren't allowed at all, which is the case for ``--multi`` with
+    ``--opposite`` accounts — one typed price can't be a valid TP (or SL)
+    for both a long and a short.
+    """
+
+    # The entry the exits are measured from: the ask for a long, the bid
+    # for a short, or the limit price with --limit.
+    entry_price: Decimal
+    direction: Direction
+    # For rounding the price to the instrument's precision before the check.
+    spec: InstrumentSpec
+
+
+# Shown when an @price is typed but price_check is None (see ExactPriceCheck).
+_NO_EXACT_PRICE = "an exact price can't be used with --opposite accounts"
+
+
+def _check_exact_price(
+    tpsl: TPSLSpec, *, take_profit: bool, price_check: ExactPriceCheck | None
+) -> None:
+    """Raise ``ValueError`` if *tpsl* is an exact price that can't be used.
+
+    Pips and %RoM targets pass through untouched: they are distances, so
+    they can't be on the wrong side of entry. An exact price is refused
+    outright when *price_check* is ``None``, and otherwise must sit on the
+    correct side of entry (``exact_exit_offset`` raises if not).
+    """
+    if tpsl.kind is not TPSLKind.PRICE:
+        return
+    if price_check is None:
+        raise ValueError(_NO_EXACT_PRICE)
+    # Only the check matters here; compute_exit_levels recomputes the offset.
+    exact_exit_offset(
+        price=tpsl.value,
+        entry_price=price_check.entry_price,
+        direction=price_check.direction,
+        spec=price_check.spec,
+        take_profit=take_profit,
+    )
+
+
+def _prompt_tpsl(
+    label: str, *, take_profit: bool, price_check: ExactPriceCheck | None
+) -> TPSLSpec | None:
     """Prompt for a TP or SL value and return a TPSLSpec, or None to skip.
 
     Accepted formats:
       ``50``  or ``50p``  → 50 pips
       ``10%``             → 10% return on margin  (stored as fraction 0.10)
+      ``@1.0950``         → that exact price (only when *price_check* is set)
+
+    *take_profit* says which side of entry an exact price belongs on; one on
+    the wrong side (or at entry) is re-prompted with the reason.
     """
+    # Only advertise @price where it's accepted.
+    price_hint = ", @price" if price_check is not None else ""
     while True:
         raw = typer.prompt(
-            f"{label} (pips, or 10% for %RoM, Enter to skip)",
+            f"{label} (pips{price_hint}, or 10% for %RoM, Enter to skip)",
             default="",
         ).strip()
         if not raw:
             return None
         try:
-            return _parse_tpsl(raw)
+            tpsl = _parse_tpsl(raw)
+            _check_exact_price(tpsl, take_profit=take_profit, price_check=price_check)
+            return tpsl
         except ValueError as exc:
-            typer.echo(f"  Invalid input: {exc}. Try '50' (pips) or '10%'.")
+            price_example = ", '@1.0950'" if price_check is not None else ""
+            typer.echo(
+                f"  Invalid input: {exc}. Try '50' (pips){price_example} or '10%'."
+            )
 
 
 def _parse_tpsl(raw: str) -> TPSLSpec:
     """Parse a TP/SL string into a TPSLSpec.
 
+    ``@PRICE`` is an exact price, a trailing ``%`` is a fraction of margin,
+    and anything else is pips with an optional trailing ``p``. Which side of
+    entry an exact price is on isn't checked here; see
+    ``_check_exact_price``.
+
     Raises ``ValueError`` on unrecognised format or non-positive value.
     """
     raw = raw.strip()
     try:
+        # Same @ prefix as the --limit entry prompt's absolute price.
+        if raw.startswith("@"):
+            return TPSLSpec(kind=TPSLKind.PRICE, value=Decimal(raw[1:]))
         if raw.endswith("%"):
             pct = Decimal(raw[:-1])
             return TPSLSpec(kind=TPSLKind.PERCENT_RETURN, value=pct / Decimal("100"))
@@ -91,19 +160,24 @@ def _parse_atr_multiple(raw: str) -> Decimal | None:
 
 
 def _prompt_stop_loss(
-    label: str, atr_pips: Decimal | None, default_multiple: Decimal
+    label: str,
+    atr_pips: Decimal | None,
+    default_multiple: Decimal,
+    *,
+    price_check: ExactPriceCheck | None,
 ) -> tuple[TPSLSpec | None, Decimal | None]:
     """Prompt for the stop-loss, defaulting to *default_multiple* x daily ATR.
 
     Returns ``(spec, atr_multiple)``: *atr_multiple* is the multiple used
-    when the stop was ATR-based, or ``None`` for a pips / %RoM stop or no
-    stop at all.
+    when the stop was ATR-based, or ``None`` for a pips / %RoM / exact-price
+    stop or no stop at all.
 
     Accepted input when the ATR is known:
       Enter               -> *default_multiple* x ATR
       ``2x`` / ``2atr``   -> 2 x ATR
       ``50`` / ``50p``    -> 50 pips
       ``10%``             -> 10% of margin
+      ``@1.0950``         -> that exact price (only when *price_check* is set)
       ``-`` / ``none``    -> no stop-loss
 
     With no ATR (*atr_pips* is ``None``) this is the plain TP/SL prompt,
@@ -111,12 +185,14 @@ def _prompt_stop_loss(
     """
     # No ATR: nothing to default to, so keep the old Enter-to-skip prompt.
     if atr_pips is None:
-        return _prompt_tpsl(label), None
+        return _prompt_tpsl(label, take_profit=False, price_check=price_check), None
 
     default_pips = atr_pips * default_multiple
+    # Only advertise @price where it's accepted.
+    price_hint = ", @price" if price_check is not None else ""
     while True:
         raw = typer.prompt(
-            f"{label} (pips, 10%, or 2x ATR; "
+            f"{label} (pips{price_hint}, 10%, or 2x ATR; "
             f"Enter = {_fmt_multiple(default_multiple)}x ATR = {default_pips:.1f}p, "
             "'-' to skip)",
             default="",
@@ -129,14 +205,18 @@ def _prompt_stop_loss(
             return None, None
         try:
             # An ATR multiple becomes a pip distance; anything else is the
-            # ordinary pips / %RoM form.
+            # ordinary pips / %RoM / @price form.
             multiple = _parse_atr_multiple(raw)
             if multiple is not None:
                 return TPSLSpec(kind=TPSLKind.PIPS, value=atr_pips * multiple), multiple
-            return _parse_tpsl(raw), None
+            tpsl = _parse_tpsl(raw)
+            _check_exact_price(tpsl, take_profit=False, price_check=price_check)
+            return tpsl, None
         except ValueError as exc:
+            price_example = " '@1.0950'," if price_check is not None else ""
             typer.echo(
-                f"  Invalid input: {exc}. Try '2x' (ATR), '50' (pips), '10%', or '-'."
+                f"  Invalid input: {exc}. "
+                f"Try '2x' (ATR), '50' (pips),{price_example} '10%', or '-'."
             )
 
 
