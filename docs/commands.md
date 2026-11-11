@@ -279,7 +279,7 @@ The flow:
 2. Runs the risk model to determine capital to deploy and enforce [trade limits](configuration.md#trade-limits-and-correlation): the open-trade cap, scale-in policy, and correlated-position check.
 3. Computes position size (units, margin required, pip value).
 4. Displays the trade plan: NAV, open trades, capital at risk, units, margin, pip value, entry price, and the instrument's daily ATR.
-5. Prompts for take-profit and stop-loss (pips or `%` return-on-margin; the stop-loss defaults to a multiple of daily ATR), and a trailing stop with `--trail`.
+5. Prompts for take-profit and stop-loss (pips, `%` return-on-margin, or an exact `@price`; the stop-loss defaults to a multiple of daily ATR), and a trailing stop with `--trail`.
 6. Displays exit prices, projected P/L, and R:R ratio.
 7. Confirms before placing the order (`y` / `n` / `e` to re-enter TP/SL and any trailing stop).
 8. Places a market order (or a limit order with `--limit`, see below); on failure, prompts to retry, save the draft, or abort.
@@ -293,16 +293,19 @@ The flow:
 |---|---|
 | `50` or `50p` | 50 pips |
 | `5%` | 5% return on margin used |
+| `@1.0950` | that exact price |
 | `2x` or `2atr` | 2 × daily ATR (stop-loss only) |
 | Enter | Take-profit: none. Stop-loss: the ATR default (see below) |
 | `-` or `none` | No stop-loss |
+
+An exact price is rounded to the instrument's precision, like a `--limit` price, and must sit on the right side of entry: above it for a long's take-profit or a short's stop-loss, below it for the other two. A price at or on the wrong side of entry is rejected and re-prompted. Entry here is the ask for a long or the bid for a short, or the limit price with `--limit`.
 
 **ATR stop-loss.** The plan shows the instrument's daily ATR: Wilder's ATR over completed daily mid-price candles, with days closing at 17:00 New York, as on most charting platforms. The period comes from `atr_period` (default 14). At the stop-loss prompt, Enter sets the stop `sl_atr_multiple` × ATR from entry (default 1.5), `2x` sets it at 2 × ATR, and `-` leaves the trade without a stop. The SL row is tagged with the multiple used:
 
 ```
   Daily ATR(14): 50.0p
   ...
-Stop-loss   (pips, 10%, or 2x ATR; Enter = 1.5x ATR = 75.0p, '-' to skip):
+Stop-loss   (pips, @price, 10%, or 2x ATR; Enter = 1.5x ATR = 75.0p, '-' to skip):
 Exit levels:
   SL: 1.09260  →  -$681.82  (-34.1% RoM)  [1.5× ATR]
 ```
@@ -335,7 +338,7 @@ A fixed stop-loss and a trailing stop can be set together; Oanda closes the trad
 
 **`--multi GROUP`** places the same trade on every account in a saved group (see [`frmj account group`](#frmj-account-group) above) instead of just the active account. Risk, sizing, and correlation are evaluated independently per account (each has its own config, NAV, and open positions); the instrument and TP/SL choice are shared, and a single confirmation covers the whole group. Because the group shares one daily ATR and one default stop-loss, every account in it must have the same `atr_period` and `sl_atr_multiple`; if they differ the trade is refused, listing each account's values. Not supported together with `--resume`.
 
-**`--opposite ACCOUNT`** (repeatable), only with `--multi`, names accounts within the group that take the *other* side of the trade — short when the dialog's direction is long, long when short. TP/SL are mirrored automatically (the same pips/%RoM target applied to the opposite direction naturally lands on the mirrored price). Every named account must already be a member of the group.
+**`--opposite ACCOUNT`** (repeatable), only with `--multi`, names accounts within the group that take the *other* side of the trade — short when the dialog's direction is long, long when short. TP/SL are mirrored automatically (the same pips/%RoM target applied to the opposite direction naturally lands on the mirrored price). An exact `@price` can't be mirrored, since a long's take-profit level would be a short's stop-loss, so it is refused when the group has `--opposite` accounts. Every named account must already be a member of the group.
 
 ## `frmj tstop`
 
