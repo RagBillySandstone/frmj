@@ -209,7 +209,7 @@ def _watch_loop(interval: int, account: str | None = None) -> None:
         )
         typer.echo(f"[{now_str()}] +{len(new_txns)} new:")
         for txn in new_txns:
-            _display_transaction(txn)
+            _display_transaction(txn, conn=conn)
 
     def show_error(exc: Exception) -> None:
         typer.echo(

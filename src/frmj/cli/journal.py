@@ -383,7 +383,7 @@ def journal(
                 if account is not None
                 else labels.get(txn["account_id"], txn["account_id"]).ljust(label_w)
             )
-            _display_transaction(txn, label, id_w)
+            _display_transaction(txn, label, id_w, conn)
             if txn["type"] == "ORDER_FILL":
                 plan = queries.get_trade_plan(conn, txn["id"])
                 if plan:

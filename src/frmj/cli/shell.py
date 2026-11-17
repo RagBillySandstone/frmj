@@ -288,7 +288,7 @@ class _Notifier:
         lines: list[str] = []
         for row in rows:
             if row["account_id"] == account.oanda_id:
-                lines.extend(_format_transaction(row))
+                lines.extend(_format_transaction(row, conn=conn))
         if lines:
             self._show(lines)
 

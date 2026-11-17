@@ -1278,3 +1278,131 @@ class TestNoteTagAccountScope:
         self, shared_id_db: Path
     ) -> None:
         assert _complete_oanda_id("") == ["5"]
+
+
+# ---------------------------------------------------------------------------
+# Instrument and price level on order, exit-order, and cancel rows
+# ---------------------------------------------------------------------------
+
+
+class TestJournalOrderDetails:
+    """Every instrument-bound row shows its instrument and price level, even
+    types whose JSON names only a trade or an order (looked up locally)."""
+
+    #: A trade as Oanda records it: market order 10 fills as 11 (trade 11),
+    #: a TP is attached (12), then replaced (cancel 13, new TP 14); a
+    #: trailing stop (15) follows, and the trade is closed by hand (16, 17).
+    _ROWS: list[tuple[str, str, str]] = [
+        (
+            "10",
+            "MARKET_ORDER",
+            '{"instrument":"EUR_USD","units":"-1000",'
+            '"takeProfitOnFill":{"price":"1.07000"}}',
+        ),
+        (
+            "11",
+            "ORDER_FILL",
+            '{"orderID":"10","instrument":"EUR_USD","units":"-1000",'
+            '"price":"1.08542","reason":"MARKET_ORDER"}',
+        ),
+        ("12", "TAKE_PROFIT_ORDER", '{"tradeID":"11","price":"1.08000"}'),
+        ("13", "ORDER_CANCEL", '{"orderID":"12","reason":"CLIENT_REQUEST_REPLACED"}'),
+        ("14", "TAKE_PROFIT_ORDER", '{"tradeID":"11","price":"1.07900"}'),
+        ("15", "TRAILING_STOP_LOSS_ORDER", '{"tradeID":"11","distance":"0.00250"}'),
+        (
+            "16",
+            "MARKET_ORDER",
+            '{"instrument":"EUR_USD","units":"1000",'
+            '"tradeClose":{"tradeID":"11","units":"ALL"}}',
+        ),
+        (
+            "17",
+            "ORDER_FILL",
+            '{"orderID":"16","instrument":"EUR_USD","units":"1000",'
+            '"price":"1.08100","reason":"MARKET_ORDER_TRADE_CLOSE"}',
+        ),
+        ("18", "STOP_LOSS_ORDER", '{"tradeID":"999","price":"1.20000"}'),
+        ("19", "TRANSFER_FUNDS", '{"amount":"100000"}'),
+        (
+            "20",
+            "DAILY_FINANCING",
+            '{"financing":"-4.00","positionFinancings":['
+            '{"instrument":"EUR_USD"},{"instrument":"GBP_USD"},'
+            '{"instrument":"USD_JPY"},{"instrument":"AUD_USD"},'
+            '{"instrument":"NZD_USD"}]}',
+        ),
+    ]
+
+    @pytest.fixture()
+    def orders_db(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+        path = tmp_path / "orders_test.db"
+        monkeypatch.setenv("FRMJ_DB_PATH", str(path))
+        monkeypatch.setenv("OANDA_API_TOKEN", "test-token-123")
+        # Auto-sync is a no-op so only the seeded rows are shown.
+        monkeypatch.setattr(
+            "frmj.cli.journal.get_client",
+            lambda conn, account_name=None: FakeClient(
+                account_id="acct-1", responses=[[]]
+            ),
+        )
+        conn = get_db(path=path)
+        set_config(conn, "account_id", "acct-1")
+        # One row a minute apart, in Oanda ID order.
+        for i, (oanda_id, txn_type, raw) in enumerate(self._ROWS):
+            conn.execute(
+                "INSERT INTO transactions (oanda_id, account_id, type, time, raw_json)"
+                " VALUES (?, 'acct-1', ?, ?, ?)",
+                (oanda_id, txn_type, f"2026-04-25T12:{i:02d}:00.000000Z", raw),
+            )
+        conn.commit()
+        conn.close()
+        return path
+
+    def _output(self) -> str:
+        result = runner.invoke(app, ["journal"], env={"COLUMNS": "80"})
+        assert result.exit_code == 0, result.output
+        return result.output
+
+    def test_market_order_shows_fill_price_and_on_fill_tp(
+        self, orders_db: Path
+    ) -> None:
+        """A market order has no price of its own: its fill's is shown."""
+        entry = _entry(self._output(), "10")
+        assert "EUR_USD SELL 1,000 units @ 1.08542  TP 1.07000" in entry
+
+    def test_closing_market_order_names_the_trade(self, orders_db: Path) -> None:
+        entry = _entry(self._output(), "16")
+        assert "EUR_USD BUY 1,000 units @ 1.08100  close #11" in entry
+
+    def test_take_profit_order_shows_trades_instrument_and_price(
+        self, orders_db: Path
+    ) -> None:
+        assert "EUR_USD TP @ 1.07900  trade #11" in _entry(self._output(), "14")
+
+    def test_trailing_stop_order_shows_distance(self, orders_db: Path) -> None:
+        entry = _entry(self._output(), "15")
+        assert "EUR_USD TS 0.00250 behind  trade #11" in entry
+
+    def test_cancel_describes_the_cancelled_order(self, orders_db: Path) -> None:
+        assert "EUR_USD TP @ 1.08000  order #12" in _entry(self._output(), "13")
+
+    def test_exit_order_for_unsynced_trade_still_shows_price(
+        self, orders_db: Path
+    ) -> None:
+        """Without the trade's fill locally, the instrument is unknown but
+        the order's own price still shows."""
+        assert "    SL @ 1.20000  trade #999" in _entry(self._output(), "18")
+
+    def test_account_level_event_stays_header_only(self, orders_db: Path) -> None:
+        entry = _entry(self._output(), "19").splitlines()
+        assert len(entry) == 1 and entry[0].endswith("TRANSFER_FUNDS")
+
+    def test_daily_financing_parent_lists_its_instruments(
+        self, orders_db: Path
+    ) -> None:
+        """Past three instruments the rest are counted, to stay narrow."""
+        entry = _entry(self._output(), "20")
+        assert "EUR_USD, GBP_USD, USD_JPY +2  Financing -$4.00" in entry
+
+    def test_every_line_fits_80_columns(self, orders_db: Path) -> None:
+        assert all(len(line) <= 80 for line in self._output().splitlines())
