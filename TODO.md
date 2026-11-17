@@ -33,3 +33,7 @@ Unlike the REST API's ORDER_FILL transactions, the Oanda Hub CSV export never st
 ### 17. `frmj book --from/--to` — export a range of snapshots for charting
 
 `frmj book orders|positions` writes one snapshot at a time (latest or `--at`). Charting the books over time in the analytics stack needs a range: one request per 20-minute snapshot between `--from` and `--to`, appended to a single CSV (it already carries `time` on every row). Oanda always sends the whole book, about 520 KB for an order book and 46 KB for a position book, and takes ~100 ms per request, so a week of EUR_USD order books is ~500 requests (~50 s); a year is ~26,000. Decide whether to throttle, how to report a missing snapshot mid-range (Oanda 404s it; skip and warn, or stop), and whether to resume an interrupted export. The analytics stack stores the result, not frmj.
+
+### 18. `journal --instrument` misses exit orders and cancels
+
+`frmj journal` now shows the instrument on TP/SL/trailing-stop orders and `ORDER_CANCEL` rows by looking up the trade's opening fill (or the cancelled order), but the `--instrument` filter (`queries._transaction_filter_sql`) still matches only `json_extract(raw_json, '$.instrument')`, which those rows lack. So `journal -i EUR_USD` drops a trade's exit orders and cancels. Extend the filter to follow `tradeID` → opening fill and `orderID` → order (or store a resolved instrument column at sync time); `export --instrument` shares the same filter.
