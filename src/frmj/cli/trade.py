@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 from decimal import Decimal
+from typing import NoReturn
 
 import typer
 
@@ -32,12 +33,17 @@ from frmj.cli._completion import (
 )
 from frmj.cli._display import _color_financing_pct, _daily_financing_home, _pl_str
 from frmj.cli._trade_helpers import (
+    _DECLINE_WORDS,
     ExactPriceCheck,
     _display_daily_atr,
     _display_exits,
     _display_risk_reward,
     _display_trail,
     _fmt_multiple,
+    _parse_exit,
+    _parse_limit_price,
+    _parse_stop_loss,
+    _parse_trailing_stop,
     _prompt_limit_price,
     _prompt_retry_save_abort,
     _prompt_stop_loss,
@@ -132,6 +138,17 @@ def _resolve_draft_account(conn: sqlite3.Connection, plan: dict) -> str | None:
     )
 
 
+def _option_error(conn: sqlite3.Connection, option: str, exc: ValueError) -> NoReturn:
+    """Report an unusable *option* value and exit 1 before any order is placed.
+
+    The prompts re-ask on bad input; an option can't, so the whole command
+    stops instead.
+    """
+    typer.echo(f"Error: {option}: {exc}.", err=True)
+    conn.close()
+    raise typer.Exit(1)
+
+
 @app.command()
 def trade(
     instrument: str | None = typer.Argument(
@@ -198,9 +215,68 @@ def trade(
         "moves behind the price as the trade goes your way. Can be combined "
         "with a fixed stop-loss; whichever triggers first closes the trade.",
     ),
+    tp: str | None = typer.Option(
+        None,
+        "--tp",
+        metavar="VALUE",
+        help="Take-profit, instead of prompting: pips (50), return on margin "
+        "(10%), an exact price (@1.0950), or none.",
+    ),
+    sl: str | None = typer.Option(
+        None,
+        "--sl",
+        metavar="VALUE",
+        help="Stop-loss, instead of prompting: pips (30), return on margin "
+        "(5%), an exact price (@1.0850), a daily-ATR multiple (2x), or none.",
+    ),
+    entry: str | None = typer.Option(
+        None,
+        "--entry",
+        "-e",
+        metavar="VALUE",
+        help="Limit entry, instead of prompting; implies --limit. Pips better "
+        "than the market (15), an exact price (@1.0950), or a percent of the "
+        "current price (0.5%).",
+    ),
+    tstop: str | None = typer.Option(
+        None,
+        "--tstop",
+        metavar="PIPS",
+        help="Trailing stop in pips, instead of prompting; implies --trail.",
+    ),
 ) -> None:
     """Plan and (optionally) execute a trade."""
     # --- Validate argument combinations --------------------------------------
+    # The options that answer a planning prompt in advance, by name, for the
+    # combinations that can't use them.
+    given_answers = [
+        name
+        for name, value in (
+            ("--tp", tp),
+            ("--sl", sl),
+            ("--entry", entry),
+            ("--tstop", tstop),
+        )
+        if value is not None
+    ]
+    if resume and given_answers:
+        typer.echo(
+            f"Error: {', '.join(given_answers)} not used with --resume "
+            "(the saved plan records its exits and entry).",
+            err=True,
+        )
+        raise typer.Exit(1)
+    if multi is not None and given_answers:
+        typer.echo(
+            f"Error: {', '.join(given_answers)} not supported with --multi.",
+            err=True,
+        )
+        raise typer.Exit(1)
+    # An entry price only makes sense for a limit order, and a trailing-stop
+    # distance only with a trailing stop, so each turns its flag on.
+    limit = limit or entry is not None
+    trail = trail or tstop is not None
+
     if resume:
         if instrument is not None or direction_str is not None:
             typer.echo(
@@ -459,7 +535,13 @@ def trade(
         # A limit order enters at the price the user picks; TP/SL, R:R, and
         # financing below are all computed from it. Unit sizing above still
         # used today's conversion rates, which is what the order is sized at.
-        if limit:
+        if entry is not None:
+            try:
+                limit_price = _parse_limit_price(entry, direction, spec, quote)
+            except ValueError as exc:
+                _option_error(conn, "--entry", exc)
+            entry_price = limit_price
+        elif limit:
             typer.echo(f"Market: bid {quote.bid} / ask {quote.ask}")
             limit_price = _prompt_limit_price(direction, spec, quote)
             entry_price = limit_price
@@ -525,18 +607,53 @@ def trade(
         # TP/SL prompts (the SL defaults to the ATR multiple when the ATR is
         # known), then the trailing stop when --trail was given. An @price
         # exit is checked against this entry (the limit price with --limit).
+        # Each given as an option is used as is, with no prompt; a bad
+        # option value stops the command.
         price_check = ExactPriceCheck(
             entry_price=entry_price, direction=direction, spec=spec
         )
-        tp_spec = _prompt_tpsl("Take-profit", take_profit=True, price_check=price_check)
-        sl_spec, sl_atr_multiple = _prompt_stop_loss(
-            "Stop-loss  ",
-            daily_atr_pips,
-            atr_config.sl_multiple,
-            price_check=price_check,
-        )
+        if tp is not None:
+            try:
+                tp_spec = (
+                    None
+                    if tp.strip().lower() in _DECLINE_WORDS
+                    else _parse_exit(tp, take_profit=True, price_check=price_check)
+                )
+            except ValueError as exc:
+                _option_error(conn, "--tp", exc)
+        else:
+            tp_spec = _prompt_tpsl(
+                "Take-profit", take_profit=True, price_check=price_check
+            )
+        if sl is not None:
+            try:
+                sl_spec, sl_atr_multiple = _parse_stop_loss(
+                    sl, daily_atr_pips, price_check=price_check
+                )
+            except ValueError as exc:
+                _option_error(conn, "--sl", exc)
+        else:
+            sl_spec, sl_atr_multiple = _prompt_stop_loss(
+                "Stop-loss  ",
+                daily_atr_pips,
+                atr_config.sl_multiple,
+                price_check=price_check,
+            )
         trail_levels: TrailingStopLevels | None = None
-        if trail:
+        if tstop is not None:
+            try:
+                trail_levels = _parse_trailing_stop(
+                    tstop,
+                    entry_price=entry_price,
+                    units=units_calc.units,
+                    direction=direction,
+                    spec=spec,
+                    quote=quote,
+                    margin_used=units_calc.margin_used,
+                )
+            except ValueError as exc:
+                _option_error(conn, "--tstop", exc)
+        elif trail:
             trail_levels = _prompt_trailing_stop(
                 entry_price=entry_price,
                 units=units_calc.units,

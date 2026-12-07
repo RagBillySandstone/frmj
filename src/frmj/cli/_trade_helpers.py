@@ -222,6 +222,10 @@ def _prompt_stop_loss(
             )
 
 
+# What declines a stop-loss at its prompt, or a TP/SL given as an option.
+_DECLINE_WORDS = ("-", "none")
+
+
 def _parse_stop_loss(
     raw: str, atr_pips: Decimal | None, *, price_check: ExactPriceCheck | None
 ) -> tuple[TPSLSpec | None, Decimal | None]:
@@ -235,7 +239,7 @@ def _parse_stop_loss(
     multiple when the daily ATR is unavailable (*atr_pips* is ``None``).
     """
     # Declining the stop is spelled out, so it can't happen by accident.
-    if raw.strip().lower() in ("-", "none"):
+    if raw.strip().lower() in _DECLINE_WORDS:
         return None, None
     # An ATR multiple becomes a pip distance; anything else is the ordinary
     # pips / %RoM / @price form.

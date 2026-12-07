@@ -27,6 +27,7 @@ from frmj.execution.oanda import AccountSummary, FinancingRate, OrderFill
 from .conftest import (
     FakeClient,
     FakeFullClient,
+    _atr_candles,
     _config_all_accounts,
     _open_trade,
     _pending_order,
@@ -1467,6 +1468,194 @@ class TestTradeTrail:
         result = runner.invoke(app, ["trade", "--resume", "--trail"])
         assert result.exit_code == 1
         assert "--trail is not used with --resume" in result.output + result.stderr
+
+
+class TestTradeOptions:
+    """``--tp`` / ``--sl`` / ``--entry`` / ``--tstop`` answer their prompts.
+
+    FakeFullClient quotes EUR_USD at bid 1.09990 / ask 1.10010, so a long
+    market entry is 1.10010: 50 pips up is 1.10510, 30 down is 1.09710.
+    """
+
+    @pytest.fixture()
+    def trade_db(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+        path = tmp_path / "trade_options_test.db"
+        monkeypatch.setenv("FRMJ_DB_PATH", str(path))
+        monkeypatch.setenv("OANDA_API_TOKEN", "test-token-123")
+        conn = get_db(path=path)
+        add_account(conn, "practice", "acct-1", is_practice=True)
+        set_active_account(conn, "practice")
+        _config_all_accounts(conn, "max_open_trades", "5")
+        conn.close()
+        return path
+
+    def _invoke(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        fake: FakeFullClient,
+        *args: str,
+        inputs: str = "",
+    ) -> Result:
+        """Run ``trade EUR_USD long`` with *args* and the fake client."""
+        monkeypatch.setattr(
+            "frmj.cli.trade.get_client", lambda conn, account_name=None: fake
+        )
+        return runner.invoke(app, ["trade", "EUR_USD", "long", *args], input=inputs)
+
+    def test_tp_and_sl_skip_their_prompts(
+        self, trade_db: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """With both given, the plan runs to the end with no input at all."""
+        fake = FakeFullClient()
+        result = self._invoke(monkeypatch, fake, "--tp", "50", "--sl", "30", "-d")
+        assert result.exit_code == 0, result.output
+        assert "Take-profit (" not in result.output
+        assert "Stop-loss" not in result.output
+        assert "TP: 1.10510" in result.output
+        assert "SL: 1.09710" in result.output
+
+    def test_options_are_attached_after_fill(
+        self, trade_db: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The values given as options are what Oanda receives."""
+        fake = FakeFullClient()
+        # Confirm, then skip the note and tags.
+        result = self._invoke(
+            monkeypatch, fake, "--tp", "@1.1100", "--sl", "30p", inputs="y\n\n\n"
+        )
+        assert result.exit_code == 0, result.output
+        assert fake.tp_attached == "1.11000"
+        assert fake.sl_attached == "1.09710"
+
+    def test_none_declines_without_prompting(
+        self, trade_db: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``none`` / ``-`` mean no exit, even where the ATR would default one."""
+        fake = FakeFullClient(candles=_atr_candles())
+        result = self._invoke(monkeypatch, fake, "--tp", "none", "--sl", "-", "-d")
+        assert result.exit_code == 0, result.output
+        assert "TP:" not in result.output
+        assert "SL:" not in result.output
+
+    def test_unanswered_prompt_still_asked(
+        self, trade_db: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``--sl`` alone still prompts for the take-profit."""
+        fake = FakeFullClient()
+        result = self._invoke(monkeypatch, fake, "--sl", "30", "-d", inputs="50\n")
+        assert result.exit_code == 0, result.output
+        assert "Take-profit (" in result.output
+        assert "TP: 1.10510" in result.output
+
+    def test_sl_atr_multiple(
+        self, trade_db: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``--sl 2x`` with a 50-pip ATR is a 100-pip stop, tagged as ATR."""
+        fake = FakeFullClient(candles=_atr_candles(range_pips=50))
+        result = self._invoke(monkeypatch, fake, "--tp", "none", "--sl", "2x", "-d")
+        assert result.exit_code == 0, result.output
+        assert "SL: 1.09010" in result.output
+        assert "[2× ATR]" in result.output
+
+    @pytest.mark.parametrize(
+        ("args", "message"),
+        [
+            (["--tp", "abc"], "--tp: 'abc' is not a number"),
+            # Below entry is the wrong side for a long's take-profit.
+            (["--tp", "@1.0900"], "--tp:"),
+            # FakeFullClient has no candles, so there's no ATR to multiply.
+            (["--sl", "2x"], "--sl: the daily ATR is unavailable"),
+            # At or above the ask a long limit would fill immediately.
+            (["--entry", "@1.2000"], "--entry:"),
+            (["--tstop", "abc"], "--tstop: 'abc' is not a number"),
+        ],
+    )
+    def test_bad_value_exits_before_any_order(
+        self,
+        trade_db: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        args: list[str],
+        message: str,
+    ) -> None:
+        """A bad option value can't be re-prompted, so the command stops."""
+        fake = FakeFullClient()
+        # Generous input: a prompt reached by mistake would confirm the order.
+        result = self._invoke(monkeypatch, fake, *args, inputs="\n\n\ny\n\n\n")
+        assert result.exit_code == 1
+        assert f"Error: {message}" in result.output + result.stderr
+        assert not fake.order_placed
+        assert fake.limit_orders == []
+
+    def test_entry_implies_limit(
+        self, trade_db: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``--entry 15`` plans a limit 15 pips below the ask, unprompted."""
+        fake = FakeFullClient()
+        result = self._invoke(
+            monkeypatch, fake, "--entry", "15", "--tp", "50", "--sl", "30", "-d"
+        )
+        assert result.exit_code == 0, result.output
+        assert "Limit entry" not in result.output
+        assert "Entry:   1.09860 (long limit, GTC" in result.output
+        assert "TP: 1.10360" in result.output
+
+    def test_entry_places_limit_order(
+        self, trade_db: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        fake = FakeFullClient()
+        result = self._invoke(
+            monkeypatch,
+            fake,
+            "--entry",
+            "@1.0950",
+            "--tp",
+            "none",
+            "--sl",
+            "none",
+            inputs="y\n\n\n",
+        )
+        assert result.exit_code == 0, result.output
+        assert len(fake.limit_orders) == 1
+        assert not fake.order_placed
+
+    def test_tstop_implies_trail(
+        self, trade_db: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``--tstop 20`` sets the trail with no --trail flag and no prompt."""
+        fake = FakeFullClient()
+        result = self._invoke(
+            monkeypatch,
+            fake,
+            "--tp",
+            "none",
+            "--sl",
+            "none",
+            "--tstop",
+            "20",
+            inputs="y\n\n\n",
+        )
+        assert result.exit_code == 0, result.output
+        assert "Trailing stop (" not in result.output
+        assert "Trail: 20.0p" in result.output
+        assert fake.trail_attached == "0.00200"
+
+    @pytest.mark.parametrize("option", ["--tp", "--sl", "--entry", "--tstop"])
+    def test_refused_with_resume(
+        self, trade_db: Path, monkeypatch: pytest.MonkeyPatch, option: str
+    ) -> None:
+        result = runner.invoke(app, ["trade", "--resume", option, "20"])
+        assert result.exit_code == 1
+        assert f"{option} not used with --resume" in result.output + result.stderr
+
+    @pytest.mark.parametrize("option", ["--tp", "--sl", "--entry", "--tstop"])
+    def test_refused_with_multi(
+        self, trade_db: Path, monkeypatch: pytest.MonkeyPatch, option: str
+    ) -> None:
+        result = runner.invoke(
+            app, ["trade", "EUR_USD", "long", "--multi", "g", option, "20"]
+        )
+        assert result.exit_code == 1
+        assert f"{option} not supported with --multi" in result.output + result.stderr
 
 
 class TestTradeFailureAndRetry:
