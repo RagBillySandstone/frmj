@@ -96,6 +96,7 @@ _COMPLETION_EXEMPT: dict[tuple[str, str], str] = {
     ("trade", "sl"): "free-form pips, %, @price, or ATR multiple (or 'none')",
     ("trade", "entry"): "free-form pips, @price, or % of price",
     ("trade", "tstop"): "numeric pip distance, no fixed set of values",
+    ("trade", "note"): "arbitrary free text",
     ("journal", "since"): "free-form date, no fixed set of values",
     ("account add", "name"): "new account name being created",
     ("account rename", "new_name"): "new account name being created",

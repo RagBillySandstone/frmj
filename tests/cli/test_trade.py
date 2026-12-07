@@ -1770,6 +1770,87 @@ class TestTradeYes:
         assert needs in result.output + result.stderr
         assert not fake.order_placed
 
+    def _note_and_tags(self, db: Path) -> tuple[list[str], set[str]]:
+        """Notes and tags saved on the fill '99999' seeded by ``_seed_fill``."""
+        conn = get_db(path=db)
+        notes = [
+            r[0]
+            for r in conn.execute(
+                "SELECT n.body FROM notes n JOIN transactions t "
+                "ON t.id = n.transaction_id WHERE t.oanda_id = '99999'"
+            )
+        ]
+        tags = {
+            r[0]
+            for r in conn.execute(
+                "SELECT g.tag FROM tags g JOIN transactions t "
+                "ON t.id = g.transaction_id WHERE t.oanda_id = '99999'"
+            )
+        }
+        conn.close()
+        return notes, tags
+
+    def _seed_fill(self, db: Path) -> None:
+        """Insert the fill FakeFullClient returns, as if synced after the order."""
+        conn = get_db(path=db)
+        conn.execute(
+            "INSERT INTO transactions (oanda_id, account_id, type, time, raw_json) "
+            "VALUES ('99999', 'acct-1', 'ORDER_FILL', '2026-04-29T12:00:00Z', '{}')"
+        )
+        conn.commit()
+        conn.close()
+
+    def test_note_and_tags_from_options(
+        self, trade_db: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``--tag`` repeats, and one value may hold space-separated tags."""
+        self._seed_fill(trade_db)
+        fake = FakeFullClient()
+        result = self._invoke(
+            monkeypatch,
+            fake,
+            "--note",
+            "Entered on breakout",
+            "--tag",
+            "breakout",
+            "--tag",
+            "london momentum",
+        )
+        assert result.exit_code == 0, result.output
+        assert self._note_and_tags(trade_db) == (
+            ["Entered on breakout"],
+            {"breakout", "london", "momentum"},
+        )
+
+    def test_note_option_without_yes_still_asks_for_tags(
+        self, trade_db: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Without --yes, --note answers only the note prompt."""
+        self._seed_fill(trade_db)
+        fake = FakeFullClient()
+        monkeypatch.setattr(
+            "frmj.cli.trade.get_client", lambda conn, account_name=None: fake
+        )
+        # Skip TP and SL, confirm, then the tags prompt.
+        result = runner.invoke(
+            app,
+            ["trade", "EUR_USD", "long", "--note", "plan A"],
+            input="\n\ny\nswing\n",
+        )
+        assert result.exit_code == 0, result.output
+        assert "Add a note" not in result.output
+        assert self._note_and_tags(trade_db) == (["plan A"], {"swing"})
+
+    @pytest.mark.parametrize("option", [["--note", "x"], ["--tag", "x"]])
+    def test_note_and_tag_refused_with_multi(
+        self, trade_db: Path, option: list[str]
+    ) -> None:
+        result = runner.invoke(app, ["trade", "EUR_USD", "long", "-m", "g", *option])
+        assert result.exit_code == 1
+        assert f"{option[0]} not supported with --multi" in (
+            result.output + result.stderr
+        )
+
     def test_refused_with_multi(self, trade_db: Path) -> None:
         result = runner.invoke(app, ["trade", "EUR_USD", "long", "-m", "g", "-y"])
         assert result.exit_code == 1

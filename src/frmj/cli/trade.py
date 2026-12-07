@@ -51,7 +51,7 @@ from frmj.cli._trade_helpers import (
     _prompt_trailing_stop,
 )
 from frmj.cli._trade_multi import _trade_multi_account
-from frmj.cli.journal import _attach_tags
+from frmj.cli.journal import _attach_tags, _complete_tag
 from frmj.domain.pricing import (
     TrailingStopLevels,
     atr_pips,
@@ -254,6 +254,18 @@ def trade(
         "but don't stop the order. If placing it fails, the plan is saved for "
         "--resume and the command exits 1.",
     ),
+    note: str | None = typer.Option(
+        None,
+        "--note",
+        "-n",
+        help="Entry note, instead of prompting for one after the order.",
+    ),
+    tags: list[str] | None = typer.Option(
+        None,
+        "--tag",
+        help="Tag for the entry, instead of prompting. Repeat for more tags.",
+        autocompletion=_complete_tag,
+    ),
 ) -> None:
     """Plan and (optionally) execute a trade."""
     # --- Validate argument combinations --------------------------------------
@@ -276,10 +288,19 @@ def trade(
             err=True,
         )
         raise typer.Exit(1)
-    if multi is not None and (given_answers or yes):
-        refused = given_answers + (["--yes"] if yes else [])
+    # Every option that skips a prompt; none is wired into --multi yet.
+    prompt_skippers = given_answers + [
+        name
+        for name, given in (
+            ("--yes", yes),
+            ("--note", note is not None),
+            ("--tag", bool(tags)),
+        )
+        if given
+    ]
+    if multi is not None and prompt_skippers:
         typer.echo(
-            f"Error: {', '.join(refused)} not supported with --multi.",
+            f"Error: {', '.join(prompt_skippers)} not supported with --multi.",
             err=True,
         )
         raise typer.Exit(1)
@@ -903,8 +924,9 @@ def trade(
         )
         journal_oanda_id = fill.transaction_id
 
-    if not yes:
-        _prompt_note_and_tags(conn, client.account_id, journal_oanda_id)
+    _record_note_and_tags(
+        conn, client.account_id, journal_oanda_id, note=note, tags=tags, ask=not yes
+    )
     conn.close()
 
 
@@ -1060,12 +1082,23 @@ def _report_market_fill(
         )
 
 
-def _prompt_note_and_tags(
-    conn: sqlite3.Connection, account_id: str, journal_oanda_id: str
+def _record_note_and_tags(
+    conn: sqlite3.Connection,
+    account_id: str,
+    journal_oanda_id: str,
+    *,
+    note: str | None,
+    tags: list[str] | None,
+    ask: bool,
 ) -> None:
-    """Prompt for an optional entry note and tags and attach them to the
-    transaction *journal_oanda_id* (a fill, or a pending limit order's
-    LIMIT_ORDER transaction).
+    """Attach an optional entry note and tags to the transaction
+    *journal_oanda_id* (a fill, or a pending limit order's LIMIT_ORDER
+    transaction).
+
+    *note* / *tags* come from ``--note`` / ``--tag``; each one not given is
+    prompted for when *ask* is true, and is none otherwise (``--yes``). A
+    ``--tag`` value may hold several space-separated tags, as the prompt
+    does.
 
     If that transaction isn't in the local DB yet (post-order sync failed),
     nothing is saved and the user is told how to add them later.
@@ -1073,7 +1106,13 @@ def _prompt_note_and_tags(
     # Resolve the transaction's synthetic DB id once; used for note and tags.
     txn_id = queries.get_transaction_id(conn, journal_oanda_id, account_id)
 
-    note_text = typer.prompt("Add a note (Enter to skip)", default="").strip()
+    # Option first, then the prompt, then nothing.
+    if note is not None:
+        note_text = note.strip()
+    elif ask:
+        note_text = typer.prompt("Add a note (Enter to skip)", default="").strip()
+    else:
+        note_text = ""
     if note_text:
         if txn_id is not None:
             queries.add_note(conn, txn_id, note_text)
@@ -1085,7 +1124,15 @@ def _prompt_note_and_tags(
                 err=True,
             )
 
-    tags_raw = typer.prompt("Tags (space-separated, Enter to skip)", default="").strip()
+    # Joined so that '--tag "a b"' splits the same way the prompt's input does.
+    if tags:
+        tags_raw = " ".join(tags).strip()
+    elif ask:
+        tags_raw = typer.prompt(
+            "Tags (space-separated, Enter to skip)", default=""
+        ).strip()
+    else:
+        tags_raw = ""
     if tags_raw and txn_id is not None:
         attached = _attach_tags(conn, txn_id, tags_raw.split())
         label = "tag" if attached == 1 else "tags"
