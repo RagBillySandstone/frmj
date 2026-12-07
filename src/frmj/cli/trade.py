@@ -244,6 +244,16 @@ def trade(
         metavar="PIPS",
         help="Trailing stop in pips, instead of prompting; implies --trail.",
     ),
+    yes: bool = typer.Option(
+        False,
+        "--yes",
+        "-y",
+        help="Ask nothing: place the order without confirming, and take any "
+        "take-profit, stop-loss, trailing stop, note, or tags not given as an "
+        "option as none (no ATR default stop). Correlation warnings are shown "
+        "but don't stop the order. If placing it fails, the plan is saved for "
+        "--resume and the command exits 1.",
+    ),
 ) -> None:
     """Plan and (optionally) execute a trade."""
     # --- Validate argument combinations --------------------------------------
@@ -266,10 +276,23 @@ def trade(
             err=True,
         )
         raise typer.Exit(1)
-    if multi is not None and given_answers:
+    if multi is not None and (given_answers or yes):
+        refused = given_answers + (["--yes"] if yes else [])
         typer.echo(
-            f"Error: {', '.join(given_answers)} not supported with --multi.",
+            f"Error: {', '.join(refused)} not supported with --multi.",
             err=True,
+        )
+        raise typer.Exit(1)
+    # --yes has no prompt to fall back on, and "none" isn't an answer for a
+    # limit entry or a trailing stop that was asked for, so they must be given.
+    if yes and limit and entry is None:
+        typer.echo(
+            "Error: --limit with --yes needs the entry: --entry VALUE.", err=True
+        )
+        raise typer.Exit(1)
+    if yes and trail and tstop is None:
+        typer.echo(
+            "Error: --trail with --yes needs the distance: --tstop PIPS.", err=True
         )
         raise typer.Exit(1)
     # An entry price only makes sense for a limit order, and a trailing-stop
@@ -456,7 +479,7 @@ def trade(
             typer.echo(f"  Trailing stop: {trail_pips:.1f} pips")
         typer.echo("")
 
-        if not typer.confirm("Place order?", default=False):
+        if not yes and not typer.confirm("Place order?", default=False):
             typer.echo("Cancelled.")
             conn.close()
             return
@@ -527,7 +550,12 @@ def trade(
         # Correlated-exposure warnings must be explicitly acknowledged rather
         # than scrolling past unread — HARD_BLOCK already aborted above via
         # CorrelatedPositionForbidden, so reaching here means warning_only.
-        if correlation_warnings and not typer.confirm("Proceed anyway?", default=False):
+        # --yes is that acknowledgement, given in advance.
+        if (
+            correlation_warnings
+            and not yes
+            and not typer.confirm("Proceed anyway?", default=False)
+        ):
             typer.echo("Order cancelled.")
             conn.close()
             raise typer.Exit(0)
@@ -621,6 +649,8 @@ def trade(
                 )
             except ValueError as exc:
                 _option_error(conn, "--tp", exc)
+        elif yes:
+            tp_spec = None
         else:
             tp_spec = _prompt_tpsl(
                 "Take-profit", take_profit=True, price_check=price_check
@@ -632,6 +662,9 @@ def trade(
                 )
             except ValueError as exc:
                 _option_error(conn, "--sl", exc)
+        elif yes:
+            # Not given means no stop: --yes never applies the ATR default.
+            sl_spec, sl_atr_multiple = None, None
         else:
             sl_spec, sl_atr_multiple = _prompt_stop_loss(
                 "Stop-loss  ",
@@ -687,8 +720,8 @@ def trade(
             conn.close()
             return
 
-        # Confirm
-        while True:
+        # Confirm, unless --yes already did.
+        while not yes:
             answer = typer.prompt("Confirm order? [y/N/e=edit]").strip().lower()
             if answer in ("n", ""):
                 typer.echo("Order cancelled.")
@@ -794,7 +827,9 @@ def trade(
         except Exception as exc:
             typer.echo(f"Error placing order: {exc}", err=True)
 
-        action = _prompt_retry_save_abort()
+        # With --yes nobody is there to choose, and retrying blindly risks a
+        # double fill after a timeout, so the plan is saved instead.
+        action = "s" if yes else _prompt_retry_save_abort()
         if action == "r":
             continue
         elif action == "s":
@@ -831,6 +866,10 @@ def trade(
             typer.echo(f"Plan saved to {plan_path}.")
             typer.echo("Resume later with:  frmj trade --resume")
             conn.close()
+            # No order was placed (as far as we know), which a script needs
+            # to be able to tell from success.
+            if yes:
+                raise typer.Exit(1)
             return
         else:  # "a"
             typer.echo("Order aborted.")
@@ -864,7 +903,8 @@ def trade(
         )
         journal_oanda_id = fill.transaction_id
 
-    _prompt_note_and_tags(conn, client.account_id, journal_oanda_id)
+    if not yes:
+        _prompt_note_and_tags(conn, client.account_id, journal_oanda_id)
     conn.close()
 
 
