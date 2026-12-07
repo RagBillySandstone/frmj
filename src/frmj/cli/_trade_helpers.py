@@ -96,9 +96,7 @@ def _prompt_tpsl(
         if not raw:
             return None
         try:
-            tpsl = _parse_tpsl(raw)
-            _check_exact_price(tpsl, take_profit=take_profit, price_check=price_check)
-            return tpsl
+            return _parse_exit(raw, take_profit=take_profit, price_check=price_check)
         except ValueError as exc:
             price_example = ", '@1.0950'" if price_check is not None else ""
             typer.echo(
@@ -128,6 +126,19 @@ def _parse_tpsl(raw: str) -> TPSLSpec:
         return TPSLSpec(kind=TPSLKind.PIPS, value=Decimal(raw.rstrip("p")))
     except InvalidOperation:
         raise ValueError(f"{raw!r} is not a number") from None
+
+
+def _parse_exit(
+    raw: str, *, take_profit: bool, price_check: ExactPriceCheck | None
+) -> TPSLSpec:
+    """Parse a TP/SL string and check an exact price against entry.
+
+    The non-interactive half of ``_prompt_tpsl``, also used for
+    ``trade --tp``. Raises ``ValueError`` with the reason on bad input.
+    """
+    tpsl = _parse_tpsl(raw)
+    _check_exact_price(tpsl, take_profit=take_profit, price_check=price_check)
+    return tpsl
 
 
 def _fmt_multiple(multiple: Decimal) -> str:
@@ -201,23 +212,41 @@ def _prompt_stop_loss(
         # Enter takes the ATR default; skipping the stop must be explicit.
         if not raw:
             return TPSLSpec(kind=TPSLKind.PIPS, value=default_pips), default_multiple
-        if raw.lower() in ("-", "none"):
-            return None, None
         try:
-            # An ATR multiple becomes a pip distance; anything else is the
-            # ordinary pips / %RoM / @price form.
-            multiple = _parse_atr_multiple(raw)
-            if multiple is not None:
-                return TPSLSpec(kind=TPSLKind.PIPS, value=atr_pips * multiple), multiple
-            tpsl = _parse_tpsl(raw)
-            _check_exact_price(tpsl, take_profit=False, price_check=price_check)
-            return tpsl, None
+            return _parse_stop_loss(raw, atr_pips, price_check=price_check)
         except ValueError as exc:
             price_example = " '@1.0950'," if price_check is not None else ""
             typer.echo(
                 f"  Invalid input: {exc}. "
                 f"Try '2x' (ATR), '50' (pips),{price_example} '10%', or '-'."
             )
+
+
+def _parse_stop_loss(
+    raw: str, atr_pips: Decimal | None, *, price_check: ExactPriceCheck | None
+) -> tuple[TPSLSpec | None, Decimal | None]:
+    """Parse a stop-loss string: ``-``/``none``, an ATR multiple, or a TP/SL form.
+
+    The non-interactive half of ``_prompt_stop_loss`` (which handles Enter
+    itself), also used for ``trade --sl``. Returns ``(spec, atr_multiple)``
+    as that prompt does: ``(None, None)`` for no stop.
+
+    Raises ``ValueError`` with the reason on bad input, including an ATR
+    multiple when the daily ATR is unavailable (*atr_pips* is ``None``).
+    """
+    # Declining the stop is spelled out, so it can't happen by accident.
+    if raw.strip().lower() in ("-", "none"):
+        return None, None
+    # An ATR multiple becomes a pip distance; anything else is the ordinary
+    # pips / %RoM / @price form.
+    multiple = _parse_atr_multiple(raw)
+    if multiple is not None:
+        if atr_pips is None:
+            raise ValueError(
+                "the daily ATR is unavailable, so an ATR stop can't be set"
+            )
+        return TPSLSpec(kind=TPSLKind.PIPS, value=atr_pips * multiple), multiple
+    return _parse_exit(raw, take_profit=False, price_check=price_check), None
 
 
 def _display_daily_atr(period: int, atr_pips: Decimal | None) -> None:
@@ -244,14 +273,24 @@ def _prompt_limit_price(
             f"Limit entry (pips from {side}, @price, or 0.5% of price)"
         ).strip()
         try:
-            entry = _parse_limit_entry(raw)
-            return compute_limit_price(
-                entry=entry, direction=direction, spec=spec, quote=quote
-            )
+            return _parse_limit_price(raw, direction, spec, quote)
         except ValueError as exc:
             typer.echo(
                 f"  Invalid input: {exc}. Try '15' (pips), '@1.0950', or '0.5%'."
             )
+
+
+def _parse_limit_price(
+    raw: str, direction: Direction, spec: InstrumentSpec, quote: PriceQuote
+) -> Decimal:
+    """Turn a limit-entry string into the limit price.
+
+    The non-interactive half of ``_prompt_limit_price``, also used for
+    ``trade --entry``. Raises ``ValueError`` on a malformed entry or a price
+    that would fill immediately.
+    """
+    entry = _parse_limit_entry(raw)
+    return compute_limit_price(entry=entry, direction=direction, spec=spec, quote=quote)
 
 
 def _parse_limit_entry(raw: str) -> LimitEntrySpec:
@@ -298,14 +337,8 @@ def _prompt_trailing_stop(
         if not raw:
             return None
         try:
-            # Strip an optional trailing 'p', as the TP/SL prompts do.
-            pips = Decimal(raw.rstrip("p"))
-        except InvalidOperation:
-            typer.echo(f"  Invalid input: {raw!r} is not a number. Try '20' (pips).")
-            continue
-        try:
-            return compute_trailing_stop(
-                pips=pips,
+            return _parse_trailing_stop(
+                raw,
                 entry_price=entry_price,
                 units=units,
                 direction=direction,
@@ -315,6 +348,38 @@ def _prompt_trailing_stop(
             )
         except ValueError as exc:
             typer.echo(f"  Invalid input: {exc}.")
+
+
+def _parse_trailing_stop(
+    raw: str,
+    *,
+    entry_price: Decimal,
+    units: int,
+    direction: Direction,
+    spec: InstrumentSpec,
+    quote: PriceQuote,
+    margin_used: Decimal,
+) -> TrailingStopLevels:
+    """Turn a trailing-stop string (``20`` or ``20p``) into its levels.
+
+    The non-interactive half of ``_prompt_trailing_stop``, also used for
+    ``trade --tstop``. Raises ``ValueError`` on a non-number or a distance
+    ``compute_trailing_stop`` rejects (e.g. below the instrument's minimum).
+    """
+    try:
+        # Strip an optional trailing 'p', as the TP/SL prompts do.
+        pips = Decimal(raw.strip().rstrip("p"))
+    except InvalidOperation:
+        raise ValueError(f"{raw!r} is not a number; try '20' (pips)") from None
+    return compute_trailing_stop(
+        pips=pips,
+        entry_price=entry_price,
+        units=units,
+        direction=direction,
+        spec=spec,
+        quote=quote,
+        margin_used=margin_used,
+    )
 
 
 def _display_trail(trail: TrailingStopLevels) -> None:

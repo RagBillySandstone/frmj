@@ -18,6 +18,7 @@ from frmj.cli import app
 from frmj.cli._trade_helpers import (
     ExactPriceCheck,
     _parse_atr_multiple,
+    _parse_stop_loss,
     _prompt_stop_loss,
 )
 from frmj.domain.pricing import TPSLKind, TPSLSpec
@@ -119,6 +120,41 @@ _LONG_AT_1_10 = ExactPriceCheck(
         display_precision=5,
     ),
 )
+
+
+class TestParseStopLoss:
+    """``_parse_stop_loss``: the prompt-free stop-loss parser behind ``--sl``."""
+
+    @pytest.mark.parametrize("raw", ["-", "none", " NONE "])
+    def test_none_words_mean_no_stop(self, raw: str) -> None:
+        """``-`` / ``none`` decline the stop explicitly."""
+        assert _parse_stop_loss(raw, Decimal("50"), price_check=_LONG_AT_1_10) == (
+            None,
+            None,
+        )
+
+    def test_atr_multiple_becomes_pips(self) -> None:
+        """``2x`` with a 50-pip ATR is a 100-pip stop, tagged with the multiple."""
+        spec, multiple = _parse_stop_loss("2x", Decimal("50"), price_check=None)
+        assert spec == TPSLSpec(kind=TPSLKind.PIPS, value=Decimal("100"))
+        assert multiple == Decimal("2")
+
+    def test_atr_multiple_without_atr_raises(self) -> None:
+        """With no daily ATR an ATR stop can't be resolved, so it's refused."""
+        with pytest.raises(ValueError, match="ATR is unavailable"):
+            _parse_stop_loss("2x", None, price_check=None)
+
+    def test_pips_have_no_multiple(self) -> None:
+        """A plain pip stop parses without an ATR multiple, ATR or not."""
+        assert _parse_stop_loss("30", None, price_check=None) == (
+            TPSLSpec(kind=TPSLKind.PIPS, value=Decimal("30")),
+            None,
+        )
+
+    def test_exact_price_on_wrong_side_raises(self) -> None:
+        """A long's stop above entry is rejected like at the prompt."""
+        with pytest.raises(ValueError):
+            _parse_stop_loss("@1.10500", None, price_check=_LONG_AT_1_10)
 
 
 def _feed_prompts(monkeypatch: pytest.MonkeyPatch, answers: list[str]) -> list[str]:
