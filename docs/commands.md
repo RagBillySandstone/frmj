@@ -260,7 +260,7 @@ Tags are normalised to lowercase. Only letters, digits, hyphens, and underscores
 
 ## `frmj trade`
 
-Interactive trade planning and execution flow.
+Trade planning and execution, either as a dialog or entirely from options (see [No-dialog trades](#no-dialog-trades)).
 
 ```sh
 frmj trade EUR_USD long
@@ -271,6 +271,8 @@ frmj trade EUR_USD long --multi my-props   # fan the same trade out to a saved a
 frmj trade EUR_USD long --account funded   # trade a non-active account
 frmj trade EUR_USD long --limit      # place a GTC limit entry order instead of a market order
 frmj trade EUR_USD long --trail      # also set a trailing stop-loss
+frmj trade EUR_USD long --tp 50 --sl 2x -y            # the whole trade, no prompts
+frmj trade EUR_USD short --entry @1.1050 --sl @1.1100 --tag fade -y
 ```
 
 The flow:
@@ -314,7 +316,7 @@ If the candles can't be fetched, the plan shows `Daily ATR(14): unavailable (no 
 
 If the account being traded (the active account, or `--account NAME`) is a live account and live mode is not enabled, the `trade` command exits with a clear error before placing any order.
 
-If the order placement request times out or fails, the plan can be saved (`s`) and resumed later with `frmj trade --resume`. The draft is written to `saved_plan.json` in the default data directory (the folder holding the default database, see [`FRMJ_DB_PATH`](configuration.md#environment-variables); setting `FRMJ_DB_PATH` does not move it) and overwrites any earlier draft. The saved plan records the account it was planned for, and `--resume` places the order on that account even if the active account has since changed. It follows the account through `frmj account rename`, and refuses to place the order if that Oanda account is no longer configured, even if another account now has its old name. `--account` cannot be combined with `--resume` or `--multi`.
+If the order placement request times out or fails, the plan can be saved (`s`; with `--yes` it is saved without asking) and resumed later with `frmj trade --resume`. The draft is written to `saved_plan.json` in the default data directory (the folder holding the default database, see [`FRMJ_DB_PATH`](configuration.md#environment-variables); setting `FRMJ_DB_PATH` does not move it) and overwrites any earlier draft. The saved plan records the account it was planned for, and `--resume` places the order on that account even if the active account has since changed. It follows the account through `frmj account rename`, and refuses to place the order if that Oanda account is no longer configured, even if another account now has its old name. `--account` cannot be combined with `--resume` or `--multi`.
 
 **`--limit`** (`-l`) places a GTC limit entry order instead of a market order. After the risk check, the current bid/ask is shown and you're prompted for the entry:
 
@@ -339,6 +341,29 @@ A fixed stop-loss and a trailing stop can be set together; Oanda closes the trad
 **`--multi GROUP`** places the same trade on every account in a saved group (see [`frmj account group`](#frmj-account-group) above) instead of just the active account. Risk, sizing, and correlation are evaluated independently per account (each has its own config, NAV, and open positions); the instrument and TP/SL choice are shared, and a single confirmation covers the whole group. Because the group shares one daily ATR and one default stop-loss, every account in it must have the same `atr_period` and `sl_atr_multiple`; if they differ the trade is refused, listing each account's values. Not supported together with `--resume`.
 
 **`--opposite ACCOUNT`** (repeatable), only with `--multi`, names accounts within the group that take the *other* side of the trade — short when the dialog's direction is long, long when short. TP/SL are mirrored automatically (the same pips/%RoM target applied to the opposite direction naturally lands on the mirrored price). An exact `@price` can't be mirrored, since a long's take-profit level would be a short's stop-loss, so it is refused when the group has `--opposite` accounts. Every named account must already be a member of the group.
+
+### No-dialog trades
+
+Each prompt of the dialog has an option that answers it in advance. The value is checked by the same rules as at the prompt, but a bad value can't be re-asked, so the command stops with exit status 1 before any order is placed.
+
+| Option | Answers | Values |
+|---|---|---|
+| `--tp VALUE` | Take-profit | `50`, `5%`, `@1.0950`, or `none` / `-` |
+| `--sl VALUE` | Stop-loss | the same, or `2x` (daily ATR multiple; refused if the ATR can't be fetched) |
+| `--entry VALUE` (`-e`) | Limit entry; implies `--limit` | `15`, `@1.0950`, `0.5%` (see `--limit` above) |
+| `--tstop PIPS` | Trailing stop; implies `--trail` | `20` or `20p` |
+| `--note TEXT` (`-n`) | Entry note | any text |
+| `--tag TAG` | Entry tags | repeat for more tags; one value may hold several, space-separated |
+
+Without `--yes`, whatever isn't given as an option is still prompted for, and the order is still confirmed. `--yes` (`-y`) asks nothing at all:
+
+- A take-profit, stop-loss, trailing stop, note, or tags not given as an option is none. There is no ATR default: without `--sl`, the trade has no stop-loss.
+- The order is placed without the `Confirm order?` step (or `--resume`'s `Place order?`).
+- Correlation warnings are printed but don't stop the order; a correlation hard block still does.
+- If placing the order fails, it is not retried, since a timed-out order may have filled. The plan is saved for `--resume`, and the command exits 1.
+- `--limit` needs `--entry`, and `--trail` needs `--tstop`: the command refuses rather than drop the entry or trailing stop you asked for.
+
+`--tp`, `--sl`, `--entry`, and `--tstop` can't be combined with `--resume`, whose draft already records them (`--yes`, `--note`, and `--tag` can). None of these options work with `--multi` yet.
 
 ## `frmj tstop`
 
