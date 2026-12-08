@@ -1,7 +1,7 @@
 """
-Exit-price pricing: convert a take-profit / stop-loss specification (in pips
-*or* percent-return-on-margin) into concrete exit prices, projected P/L in
-home currency, and return-on-margin figures at each exit.
+Exit-price pricing: convert a take-profit / stop-loss specification (in pips,
+percent-return-on-margin, *or* an exact price) into concrete exit prices,
+projected P/L in home currency, and return-on-margin figures at each exit.
 
 This is the third pure-domain module. The pipeline is now:
 
@@ -27,6 +27,10 @@ the given direction; signs in the output (P/L, return) are derived.
 
 This keeps the user-facing surface symmetric and avoids the "did I have to
 negate the SL?" foot-gun.
+
+An exact price (``TPSLSpec(PRICE, 1.0950)``) is the one form that carries
+its own side, so it is checked rather than signed: ``exact_exit_offset``
+rejects a TP or SL on the wrong side of entry.
 
 The same "positive magnitude, direction supplies the sign" convention applies
 to limit-order entries (``LimitEntrySpec`` / ``compute_limit_price``): a pip
@@ -78,19 +82,25 @@ UNREALISTIC_RETURN_THRESHOLD: Decimal = Decimal("1.0")
 
 
 class TPSLKind(Enum):
-    """How the user expressed their target — distance in pips or fraction
-    of margin returned. Both forms are first-class; we convert internally."""
+    """How the user expressed their target — distance in pips, fraction of
+    margin returned, or the exit price itself. All are first-class; we
+    convert to a price offset internally."""
 
     PIPS = "pips"
     PERCENT_RETURN = "percent_return"
+    # The exit price itself (e.g. a chart level). Unlike the other two it is
+    # not a distance, so it must already sit on the correct side of entry —
+    # see exact_exit_offset.
+    PRICE = "price"
 
 
 @dataclass(frozen=True, slots=True)
 class TPSLSpec:
     """A take-profit *or* stop-loss target.
 
-    ``value`` is always a positive magnitude — the function infers sign
-    from whether it is the TP or SL slot and from ``Direction``. We
+    ``value`` is always positive. For ``PIPS`` / ``PERCENT_RETURN`` it is a
+    magnitude and the function infers sign from whether it is the TP or SL
+    slot and from ``Direction``; for ``PRICE`` it is the exit price. We
     validate at construction so a typo (negative pips, zero percent)
     fails immediately rather than silently picking the wrong side of
     entry.
@@ -184,6 +194,9 @@ def _favorable_offset_in_quote(
     BelowMinimumUnits otherwise) and ``quote_to_home > 0`` by PriceQuote
     validation, so the division is always safe here.
     """
+    # An exact price is not a distance; compute_exit_levels routes it to
+    # exact_exit_offset instead, which needs entry and direction.
+    assert target.kind is not TPSLKind.PRICE
     if target.kind is TPSLKind.PIPS:
         return target.value * pip_size(spec)
     # PERCENT_RETURN branch: solve for the price move that moves margin by
@@ -207,6 +220,55 @@ def _quantize_price(price: Decimal, spec: InstrumentSpec) -> Decimal:
     """
     quantum = Decimal(1).scaleb(-spec.display_precision)
     return price.quantize(quantum, rounding=ROUND_HALF_UP)
+
+
+def exact_exit_offset(
+    *,
+    price: Decimal,
+    entry_price: Decimal,
+    direction: Direction,
+    spec: InstrumentSpec,
+    take_profit: bool,
+) -> Decimal:
+    """The favorable-offset magnitude (quote ccy) from entry to an exact exit.
+
+    *price* is first rounded to the instrument's display precision — the
+    value Oanda will actually receive — and the offset is measured to that
+    rounded price, so the projected P/L matches the order. This mirrors
+    ``compute_limit_price``, which also rounds before validating.
+
+    A take-profit must sit on the favorable side of entry (above for a long,
+    below for a short) and a stop-loss on the adverse side. The return value
+    is always positive, in the same convention as
+    ``_favorable_offset_in_quote``, so the caller can treat all three
+    ``TPSLKind`` values alike from here on.
+
+    Raises:
+        ValueError: if the rounded price is at entry or on the wrong side.
+    """
+    rounded = _quantize_price(price, spec)
+
+    # +1 for LONG (favorable = up), -1 for SHORT, as in compute_exit_levels.
+    favor_sign = Decimal(1) if direction is Direction.LONG else Decimal(-1)
+
+    # How far the price lies in the trade's favor; negative when adverse.
+    # A TP wants this positive, an SL wants it negative, so the SL's offset
+    # is its negation.
+    favorable_move = favor_sign * (rounded - entry_price)
+    offset = favorable_move if take_profit else -favorable_move
+
+    # Zero (exactly at entry) is as unusable as the wrong side: a stop at
+    # entry closes the trade immediately, a target at entry is no target.
+    if offset <= 0:
+        label = "take-profit" if take_profit else "stop-loss"
+        # A long's TP and a short's SL go above entry; the other two below.
+        wants_above = take_profit == (direction is Direction.LONG)
+        side = "above" if wants_above else "below"
+        raise ValueError(
+            f"a {direction.value} {label} must be {side} entry {entry_price}; "
+            f"got {rounded}"
+        )
+    return offset
 
 
 def _profit_home_for_offset(
@@ -242,7 +304,9 @@ def compute_exit_levels(
     Compute exit prices and projected P/L for the supplied TP/SL.
 
     Either ``take_profit`` or ``stop_loss`` can be ``None``; the
-    corresponding output fields are then ``None``. If both are ``None``
+    corresponding output fields are then ``None``. A ``PRICE`` target is
+    checked with ``exact_exit_offset``, so a TP/SL on the wrong side of
+    entry raises ``ValueError``. If both are ``None``
     we still return a valid ExitLevels (no prices, empty warnings) — the
     CLI may want to display the trade plan before the user has chosen
     levels.
@@ -284,13 +348,24 @@ def compute_exit_levels(
     profit_home: Decimal | None = None
     rom_tp: Decimal | None = None
     if take_profit is not None:
-        tp_offset_quote = _favorable_offset_in_quote(
-            target=take_profit,
-            units=units,
-            spec=spec,
-            quote=quote,
-            margin_used=margin_used,
-        )
+        # An exact price becomes an offset from entry here, so everything
+        # below (price, P/L, warnings) treats all kinds the same way.
+        if take_profit.kind is TPSLKind.PRICE:
+            tp_offset_quote = exact_exit_offset(
+                price=take_profit.value,
+                entry_price=entry_price,
+                direction=direction,
+                spec=spec,
+                take_profit=True,
+            )
+        else:
+            tp_offset_quote = _favorable_offset_in_quote(
+                target=take_profit,
+                units=units,
+                spec=spec,
+                quote=quote,
+                margin_used=margin_used,
+            )
         tp_price = _quantize_price(entry_price + favor_sign * tp_offset_quote, spec)
         profit_home = _profit_home_for_offset(
             favorable_offset_quote=tp_offset_quote,
@@ -323,13 +398,24 @@ def compute_exit_levels(
     loss_home: Decimal | None = None
     rom_sl: Decimal | None = None
     if stop_loss is not None:
-        sl_offset_quote = _favorable_offset_in_quote(
-            target=stop_loss,
-            units=units,
-            spec=spec,
-            quote=quote,
-            margin_used=margin_used,
-        )
+        # Same routing as the TP: an exact price is checked and turned into
+        # a (positive) adverse offset from entry.
+        if stop_loss.kind is TPSLKind.PRICE:
+            sl_offset_quote = exact_exit_offset(
+                price=stop_loss.value,
+                entry_price=entry_price,
+                direction=direction,
+                spec=spec,
+                take_profit=False,
+            )
+        else:
+            sl_offset_quote = _favorable_offset_in_quote(
+                target=stop_loss,
+                units=units,
+                spec=spec,
+                quote=quote,
+                margin_used=margin_used,
+            )
         # SL sits on the *adverse* side of entry, so we subtract a
         # favorable offset.
         sl_price = _quantize_price(entry_price - favor_sign * sl_offset_quote, spec)

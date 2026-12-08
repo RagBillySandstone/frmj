@@ -2,7 +2,7 @@
 
 Coverage strategy:
 * Both TP and SL, independently and together.
-* Both PIPS and PERCENT_RETURN kinds.
+* PIPS and PERCENT_RETURN kinds, plus PRICE (exact levels, side-checked).
 * Both LONG and SHORT directions (sign flips are the most common source of
   bugs in pricing math, so we explicitly assert both sides of every case).
 * Round-trip: if you specify a TP in PIPS, the projected_profit_home should
@@ -34,6 +34,7 @@ from frmj.domain.pricing import (
     compute_exit_levels,
     compute_limit_price,
     compute_trailing_stop,
+    exact_exit_offset,
     pip_size,
     pip_value_home,
     planned_loss_home,
@@ -433,6 +434,117 @@ class TestRoundTrip:
             sl=TPSLSpec(TPSLKind.PERCENT_RETURN, Decimal("0.10")),
         )
         assert result_pips.projected_loss_home == result_pct.projected_loss_home
+
+
+# ---------------------------------------------------------------------------
+# PRICE mode — exact TP/SL prices
+# ---------------------------------------------------------------------------
+#
+# Entry 1.10 throughout (the _call default), so a long's TP and a short's SL
+# must be above 1.10 and a long's SL and a short's TP below it.
+
+
+def _price(value: str) -> TPSLSpec:
+    return TPSLSpec(TPSLKind.PRICE, Decimal(value))
+
+
+class TestExactPrice:
+    def test_long_tp_and_sl_land_on_the_typed_prices(self) -> None:
+        result = _call(tp=_price("1.1050"), sl=_price("1.0970"))
+        assert result.take_profit_price == Decimal("1.10500")
+        assert result.stop_loss_price == Decimal("1.09700")
+
+    def test_short_tp_and_sl_land_on_the_typed_prices(self) -> None:
+        result = _call(
+            direction=Direction.SHORT, tp=_price("1.0950"), sl=_price("1.1030")
+        )
+        assert result.take_profit_price == Decimal("1.09500")
+        assert result.stop_loss_price == Decimal("1.10300")
+
+    def test_matches_the_equivalent_pips_target(self) -> None:
+        """@1.1050 on a 1.10 long is 50 pips: same profit, RoM, and price."""
+        by_price = _call(tp=_price("1.1050"), sl=_price("1.0970"))
+        by_pips = _call(
+            tp=TPSLSpec(TPSLKind.PIPS, Decimal("50")),
+            sl=TPSLSpec(TPSLKind.PIPS, Decimal("30")),
+        )
+        assert by_price == by_pips
+
+    def test_price_is_rounded_before_pl(self) -> None:
+        """1.105004 rounds to 1.10500; P/L is for the rounded (sent) price."""
+        result = _call(tp=_price("1.105004"))
+        assert result.take_profit_price == Decimal("1.10500")
+        # 50 pips on 10_000 units at $1/pip-unit = $50 exactly.
+        assert result.projected_profit_home == Decimal("50.00000")
+
+    def test_jpy_pair(self) -> None:
+        result = _call(
+            entry=Decimal("150.00"),
+            spec=_usd_jpy_spec(),
+            quote=_usd_jpy_quote(),
+            tp=_price("150.75"),
+        )
+        assert result.take_profit_price == Decimal("150.750")
+
+    def test_far_price_still_warns(self) -> None:
+        result = _call(tp=_price("1.2000"))  # 1000 pips
+        assert any("pips away" in w for w in result.warnings)
+
+    @pytest.mark.parametrize(
+        ("direction", "tp", "sl", "message"),
+        [
+            # Wrong side.
+            (Direction.LONG, "1.0950", None, "long take-profit must be above"),
+            (Direction.LONG, None, "1.1050", "long stop-loss must be below"),
+            (Direction.SHORT, "1.1050", None, "short take-profit must be below"),
+            (Direction.SHORT, None, "1.0950", "short stop-loss must be above"),
+            # Exactly at entry.
+            (Direction.LONG, "1.10", None, "must be above"),
+            (Direction.LONG, None, "1.10", "must be below"),
+            # Rounds back onto entry.
+            (Direction.LONG, "1.100001", None, "must be above"),
+        ],
+    )
+    def test_wrong_side_or_at_entry_rejected(
+        self,
+        direction: Direction,
+        tp: str | None,
+        sl: str | None,
+        message: str,
+    ) -> None:
+        with pytest.raises(ValueError, match=message):
+            _call(
+                direction=direction,
+                tp=_price(tp) if tp is not None else None,
+                sl=_price(sl) if sl is not None else None,
+            )
+
+
+class TestExactExitOffset:
+    """The check the trade prompt runs on its own, before exit levels."""
+
+    def test_returns_positive_offset_for_valid_sl(self) -> None:
+        offset = exact_exit_offset(
+            price=Decimal("1.0970"),
+            entry_price=Decimal("1.10"),
+            direction=Direction.LONG,
+            spec=_eur_usd_spec(),
+            take_profit=False,
+        )
+        assert offset == Decimal("0.00300")
+
+    def test_error_names_entry_and_rounded_price(self) -> None:
+        with pytest.raises(ValueError) as excinfo:
+            exact_exit_offset(
+                price=Decimal("1.1050004"),
+                entry_price=Decimal("1.10020"),
+                direction=Direction.LONG,
+                spec=_eur_usd_spec(),
+                take_profit=False,
+            )
+        assert str(excinfo.value) == (
+            "a long stop-loss must be below entry 1.10020; got 1.10500"
+        )
 
 
 # ---------------------------------------------------------------------------

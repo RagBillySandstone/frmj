@@ -27,6 +27,7 @@ from frmj.execution.oanda import AccountSummary, FinancingRate, OrderFill
 from .conftest import (
     FakeClient,
     FakeFullClient,
+    _atr_candles,
     _config_all_accounts,
     _open_trade,
     _pending_order,
@@ -225,6 +226,33 @@ class TestTradeExecute:
         assert result.exit_code == 0, result.output
         assert "Invalid input" in result.output
         assert fake.tp_attached is not None
+
+    def test_exact_price_tpsl_attached_as_typed(
+        self, trade_db: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """'@1.1050' / '@1.0970' attach those prices, at full precision."""
+        fake = FakeFullClient()
+        result = self._invoke(monkeypatch, fake, "@1.1050\n@1.0970\ny\n\n\n")
+        assert result.exit_code == 0, result.output
+        assert fake.tp_attached == "1.10500"
+        assert fake.sl_attached == "1.09700"
+        assert "TP: 1.10500" in result.output
+        assert "SL: 1.09700" in result.output
+
+    def test_exact_price_on_wrong_side_reprompts(
+        self, trade_db: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A long's TP below entry (ask 1.10010) or SL above it re-prompts."""
+        fake = FakeFullClient()
+        # bad TP, good TP, bad SL, good SL, confirm=y, note/tags skip
+        result = self._invoke(
+            monkeypatch, fake, "@1.0950\n@1.1050\n@1.1050\n@1.0970\ny\n\n\n"
+        )
+        assert result.exit_code == 0, result.output
+        assert "long take-profit must be above entry 1.10010" in result.output
+        assert "long stop-loss must be below entry 1.10010" in result.output
+        assert fake.tp_attached == "1.10500"
+        assert fake.sl_attached == "1.09700"
 
     def test_percent_return_tpsl_format_accepted(
         self, trade_db: Path, monkeypatch: pytest.MonkeyPatch
@@ -1025,6 +1053,18 @@ class TestTradeLimit:
         assert "Take-profit 1.10360 will be set when it fills" in result.output
         assert "Stop-loss 1.09560 will be set when it fills" in result.output
 
+    def test_exact_price_sl_is_checked_against_the_limit(
+        self, trade_db: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An SL below the ask but above the limit entry is still rejected."""
+        fake = FakeFullClient()
+        # limit 15 pips (1.09860), skip TP, SL above the limit, then below it,
+        # confirm=y, note/tags skip
+        result = self._invoke(monkeypatch, fake, "15\n\n@1.0990\n@1.0950\ny\n\n\n")
+        assert result.exit_code == 0, result.output
+        assert "long stop-loss must be below entry 1.09860" in result.output
+        assert fake.limit_orders[0]["stop_loss_price"] == Decimal("1.09500")
+
     def test_short_limit_sends_negative_units(
         self, trade_db: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1428,6 +1468,417 @@ class TestTradeTrail:
         result = runner.invoke(app, ["trade", "--resume", "--trail"])
         assert result.exit_code == 1
         assert "--trail is not used with --resume" in result.output + result.stderr
+
+
+class TestTradeOptions:
+    """``--tp`` / ``--sl`` / ``--entry`` / ``--tstop`` answer their prompts.
+
+    FakeFullClient quotes EUR_USD at bid 1.09990 / ask 1.10010, so a long
+    market entry is 1.10010: 50 pips up is 1.10510, 30 down is 1.09710.
+    """
+
+    @pytest.fixture()
+    def trade_db(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+        path = tmp_path / "trade_options_test.db"
+        monkeypatch.setenv("FRMJ_DB_PATH", str(path))
+        monkeypatch.setenv("OANDA_API_TOKEN", "test-token-123")
+        conn = get_db(path=path)
+        add_account(conn, "practice", "acct-1", is_practice=True)
+        set_active_account(conn, "practice")
+        _config_all_accounts(conn, "max_open_trades", "5")
+        conn.close()
+        return path
+
+    def _invoke(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        fake: FakeFullClient,
+        *args: str,
+        inputs: str = "",
+    ) -> Result:
+        """Run ``trade EUR_USD long`` with *args* and the fake client."""
+        monkeypatch.setattr(
+            "frmj.cli.trade.get_client", lambda conn, account_name=None: fake
+        )
+        return runner.invoke(app, ["trade", "EUR_USD", "long", *args], input=inputs)
+
+    def test_tp_and_sl_skip_their_prompts(
+        self, trade_db: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """With both given, the plan runs to the end with no input at all."""
+        fake = FakeFullClient()
+        result = self._invoke(monkeypatch, fake, "--tp", "50", "--sl", "30", "-d")
+        assert result.exit_code == 0, result.output
+        assert "Take-profit (" not in result.output
+        assert "Stop-loss" not in result.output
+        assert "TP: 1.10510" in result.output
+        assert "SL: 1.09710" in result.output
+
+    def test_options_are_attached_after_fill(
+        self, trade_db: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The values given as options are what Oanda receives."""
+        fake = FakeFullClient()
+        # Confirm, then skip the note and tags.
+        result = self._invoke(
+            monkeypatch, fake, "--tp", "@1.1100", "--sl", "30p", inputs="y\n\n\n"
+        )
+        assert result.exit_code == 0, result.output
+        assert fake.tp_attached == "1.11000"
+        assert fake.sl_attached == "1.09710"
+
+    def test_none_declines_without_prompting(
+        self, trade_db: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``none`` / ``-`` mean no exit, even where the ATR would default one."""
+        fake = FakeFullClient(candles=_atr_candles())
+        result = self._invoke(monkeypatch, fake, "--tp", "none", "--sl", "-", "-d")
+        assert result.exit_code == 0, result.output
+        assert "TP:" not in result.output
+        assert "SL:" not in result.output
+
+    def test_unanswered_prompt_still_asked(
+        self, trade_db: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``--sl`` alone still prompts for the take-profit."""
+        fake = FakeFullClient()
+        result = self._invoke(monkeypatch, fake, "--sl", "30", "-d", inputs="50\n")
+        assert result.exit_code == 0, result.output
+        assert "Take-profit (" in result.output
+        assert "TP: 1.10510" in result.output
+
+    def test_sl_atr_multiple(
+        self, trade_db: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``--sl 2x`` with a 50-pip ATR is a 100-pip stop, tagged as ATR."""
+        fake = FakeFullClient(candles=_atr_candles(range_pips=50))
+        result = self._invoke(monkeypatch, fake, "--tp", "none", "--sl", "2x", "-d")
+        assert result.exit_code == 0, result.output
+        assert "SL: 1.09010" in result.output
+        assert "[2× ATR]" in result.output
+
+    @pytest.mark.parametrize(
+        ("args", "message"),
+        [
+            (["--tp", "abc"], "--tp: 'abc' is not a number"),
+            # Below entry is the wrong side for a long's take-profit.
+            (["--tp", "@1.0900"], "--tp:"),
+            # FakeFullClient has no candles, so there's no ATR to multiply.
+            (["--sl", "2x"], "--sl: the daily ATR is unavailable"),
+            # At or above the ask a long limit would fill immediately.
+            (["--entry", "@1.2000"], "--entry:"),
+            (["--tstop", "abc"], "--tstop: 'abc' is not a number"),
+        ],
+    )
+    def test_bad_value_exits_before_any_order(
+        self,
+        trade_db: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        args: list[str],
+        message: str,
+    ) -> None:
+        """A bad option value can't be re-prompted, so the command stops."""
+        fake = FakeFullClient()
+        # Generous input: a prompt reached by mistake would confirm the order.
+        result = self._invoke(monkeypatch, fake, *args, inputs="\n\n\ny\n\n\n")
+        assert result.exit_code == 1
+        assert f"Error: {message}" in result.output + result.stderr
+        assert not fake.order_placed
+        assert fake.limit_orders == []
+
+    def test_entry_implies_limit(
+        self, trade_db: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``--entry 15`` plans a limit 15 pips below the ask, unprompted."""
+        fake = FakeFullClient()
+        result = self._invoke(
+            monkeypatch, fake, "--entry", "15", "--tp", "50", "--sl", "30", "-d"
+        )
+        assert result.exit_code == 0, result.output
+        assert "Limit entry" not in result.output
+        assert "Entry:   1.09860 (long limit, GTC" in result.output
+        assert "TP: 1.10360" in result.output
+
+    def test_entry_places_limit_order(
+        self, trade_db: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        fake = FakeFullClient()
+        result = self._invoke(
+            monkeypatch,
+            fake,
+            "--entry",
+            "@1.0950",
+            "--tp",
+            "none",
+            "--sl",
+            "none",
+            inputs="y\n\n\n",
+        )
+        assert result.exit_code == 0, result.output
+        assert len(fake.limit_orders) == 1
+        assert not fake.order_placed
+
+    def test_tstop_implies_trail(
+        self, trade_db: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``--tstop 20`` sets the trail with no --trail flag and no prompt."""
+        fake = FakeFullClient()
+        result = self._invoke(
+            monkeypatch,
+            fake,
+            "--tp",
+            "none",
+            "--sl",
+            "none",
+            "--tstop",
+            "20",
+            inputs="y\n\n\n",
+        )
+        assert result.exit_code == 0, result.output
+        assert "Trailing stop (" not in result.output
+        assert "Trail: 20.0p" in result.output
+        assert fake.trail_attached == "0.00200"
+
+    @pytest.mark.parametrize("option", ["--tp", "--sl", "--entry", "--tstop"])
+    def test_refused_with_resume(
+        self, trade_db: Path, monkeypatch: pytest.MonkeyPatch, option: str
+    ) -> None:
+        result = runner.invoke(app, ["trade", "--resume", option, "20"])
+        assert result.exit_code == 1
+        assert f"{option} not used with --resume" in result.output + result.stderr
+
+    @pytest.mark.parametrize("option", ["--tp", "--sl", "--entry", "--tstop"])
+    def test_refused_with_multi(
+        self, trade_db: Path, monkeypatch: pytest.MonkeyPatch, option: str
+    ) -> None:
+        result = runner.invoke(
+            app, ["trade", "EUR_USD", "long", "--multi", "g", option, "20"]
+        )
+        assert result.exit_code == 1
+        assert f"{option} not supported with --multi" in result.output + result.stderr
+
+
+class TestTradeYes:
+    """``trade --yes`` asks nothing: unanswered values are none, no confirm."""
+
+    @pytest.fixture()
+    def trade_db(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+        path = tmp_path / "trade_yes_test.db"
+        monkeypatch.setenv("FRMJ_DB_PATH", str(path))
+        monkeypatch.setenv("OANDA_API_TOKEN", "test-token-123")
+        conn = get_db(path=path)
+        add_account(conn, "practice", "acct-1", is_practice=True)
+        set_active_account(conn, "practice")
+        _config_all_accounts(conn, "max_open_trades", "5")
+        conn.close()
+        return path
+
+    @pytest.fixture()
+    def plan_file(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+        """Redirect draft plan writes to a temp path."""
+        path = tmp_path / "saved_plan.json"
+        monkeypatch.setattr("frmj.app._DRAFT_PLAN_PATH", path)
+        return path
+
+    def _invoke(
+        self, monkeypatch: pytest.MonkeyPatch, fake: FakeFullClient, *args: str
+    ) -> Result:
+        """Run ``trade EUR_USD long -y`` with *args* and no input at all.
+
+        CliRunner's stdin is empty, so any prompt reached would abort.
+        """
+        monkeypatch.setattr(
+            "frmj.cli.trade.get_client", lambda conn, account_name=None: fake
+        )
+        return runner.invoke(app, ["trade", "EUR_USD", "long", "-y", *args])
+
+    def test_places_order_without_exits_or_atr_default(
+        self, trade_db: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Nothing given means no TP and no SL, even with a daily ATR."""
+        fake = FakeFullClient(candles=_atr_candles())
+        result = self._invoke(monkeypatch, fake)
+        assert result.exit_code == 0, result.output
+        assert fake.order_placed
+        assert fake.tp_attached is None
+        assert fake.sl_attached is None
+        for prompt in ("Take-profit (", "Stop-loss", "Confirm order", "Add a note"):
+            assert prompt not in result.output
+
+    def test_given_exits_are_attached(
+        self, trade_db: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        fake = FakeFullClient()
+        result = self._invoke(monkeypatch, fake, "--tp", "50", "--sl", "30")
+        assert result.exit_code == 0, result.output
+        assert fake.tp_attached == "1.10510"
+        assert fake.sl_attached == "1.09710"
+
+    def test_dry_run_places_nothing(
+        self, trade_db: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        fake = FakeFullClient()
+        result = self._invoke(monkeypatch, fake, "--sl", "30", "--dry-run")
+        assert result.exit_code == 0, result.output
+        assert "[DRY RUN]" in result.output
+        assert not fake.order_placed
+
+    def test_correlation_warning_shown_but_not_asked(
+        self, trade_db: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        fake = FakeFullClient(
+            open_trades=[_open_trade(instrument="GBP_USD", direction="LONG")]
+        )
+        result = self._invoke(monkeypatch, fake)
+        assert result.exit_code == 0, result.output
+        assert "shares USD exposure" in result.output + result.stderr
+        assert "Proceed anyway?" not in result.output + result.stderr
+        assert fake.order_placed
+
+    def test_failed_order_saves_plan_and_exits_1(
+        self, trade_db: Path, plan_file: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """No retry (a timeout may have filled): one attempt, then save."""
+        fake = FakeFullClient()
+        calls: list[int] = []
+
+        def _fail(instrument: str, units_signed: int) -> OrderFill:
+            calls.append(1)
+            raise RuntimeError("fail")
+
+        fake.place_market_order = _fail  # type: ignore[method-assign]
+        result = self._invoke(monkeypatch, fake, "--sl", "30")
+        assert result.exit_code == 1
+        assert len(calls) == 1
+        assert "[R]etry" not in result.output
+        assert json.loads(plan_file.read_text())["sl_price"] == "1.09710"
+
+    @pytest.mark.parametrize(
+        ("flag", "needs"), [("--limit", "--entry VALUE"), ("--trail", "--tstop PIPS")]
+    )
+    def test_flag_without_its_value_is_refused(
+        self,
+        trade_db: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        flag: str,
+        needs: str,
+    ) -> None:
+        """A limit entry or trail that was asked for can't silently be none."""
+        fake = FakeFullClient()
+        result = self._invoke(monkeypatch, fake, flag)
+        assert result.exit_code == 1
+        assert needs in result.output + result.stderr
+        assert not fake.order_placed
+
+    def _note_and_tags(self, db: Path) -> tuple[list[str], set[str]]:
+        """Notes and tags saved on the fill '99999' seeded by ``_seed_fill``."""
+        conn = get_db(path=db)
+        notes = [
+            r[0]
+            for r in conn.execute(
+                "SELECT n.body FROM notes n JOIN transactions t "
+                "ON t.id = n.transaction_id WHERE t.oanda_id = '99999'"
+            )
+        ]
+        tags = {
+            r[0]
+            for r in conn.execute(
+                "SELECT g.tag FROM tags g JOIN transactions t "
+                "ON t.id = g.transaction_id WHERE t.oanda_id = '99999'"
+            )
+        }
+        conn.close()
+        return notes, tags
+
+    def _seed_fill(self, db: Path) -> None:
+        """Insert the fill FakeFullClient returns, as if synced after the order."""
+        conn = get_db(path=db)
+        conn.execute(
+            "INSERT INTO transactions (oanda_id, account_id, type, time, raw_json) "
+            "VALUES ('99999', 'acct-1', 'ORDER_FILL', '2026-04-29T12:00:00Z', '{}')"
+        )
+        conn.commit()
+        conn.close()
+
+    def test_note_and_tags_from_options(
+        self, trade_db: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``--tag`` repeats, and one value may hold space-separated tags."""
+        self._seed_fill(trade_db)
+        fake = FakeFullClient()
+        result = self._invoke(
+            monkeypatch,
+            fake,
+            "--note",
+            "Entered on breakout",
+            "--tag",
+            "breakout",
+            "--tag",
+            "london momentum",
+        )
+        assert result.exit_code == 0, result.output
+        assert self._note_and_tags(trade_db) == (
+            ["Entered on breakout"],
+            {"breakout", "london", "momentum"},
+        )
+
+    def test_note_option_without_yes_still_asks_for_tags(
+        self, trade_db: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Without --yes, --note answers only the note prompt."""
+        self._seed_fill(trade_db)
+        fake = FakeFullClient()
+        monkeypatch.setattr(
+            "frmj.cli.trade.get_client", lambda conn, account_name=None: fake
+        )
+        # Skip TP and SL, confirm, then the tags prompt.
+        result = runner.invoke(
+            app,
+            ["trade", "EUR_USD", "long", "--note", "plan A"],
+            input="\n\ny\nswing\n",
+        )
+        assert result.exit_code == 0, result.output
+        assert "Add a note" not in result.output
+        assert self._note_and_tags(trade_db) == (["plan A"], {"swing"})
+
+    @pytest.mark.parametrize("option", [["--note", "x"], ["--tag", "x"]])
+    def test_note_and_tag_refused_with_multi(
+        self, trade_db: Path, option: list[str]
+    ) -> None:
+        result = runner.invoke(app, ["trade", "EUR_USD", "long", "-m", "g", *option])
+        assert result.exit_code == 1
+        assert f"{option[0]} not supported with --multi" in (
+            result.output + result.stderr
+        )
+
+    def test_refused_with_multi(self, trade_db: Path) -> None:
+        result = runner.invoke(app, ["trade", "EUR_USD", "long", "-m", "g", "-y"])
+        assert result.exit_code == 1
+        assert "--yes not supported with --multi" in result.output + result.stderr
+
+    def test_resume_skips_its_confirmation(
+        self, trade_db: Path, plan_file: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        plan_file.write_text(
+            json.dumps(
+                {
+                    "instrument": "EUR_USD",
+                    "direction": "long",
+                    "units_signed": 10000,
+                    "tp_price": None,
+                    "sl_price": "1.09750",
+                }
+            )
+        )
+        fake = FakeFullClient()
+        monkeypatch.setattr(
+            "frmj.cli.trade.get_client", lambda conn, account_name=None: fake
+        )
+        result = runner.invoke(app, ["trade", "--resume", "-y"])
+        assert result.exit_code == 0, result.output
+        assert "Place order?" not in result.output
+        assert fake.order_placed
+        assert fake.sl_attached == "1.09750"
 
 
 class TestTradeFailureAndRetry:
@@ -2432,6 +2883,17 @@ class TestTradeMultiAccount:
         assert fakes["alpha"].order_placed
         assert fakes["beta"].order_placed
 
+    def test_exact_price_tpsl_on_every_account(
+        self, multi_db: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Without --opposite an exact price is the same level on every account."""
+        fakes = {"alpha": self._fake("alpha-acct"), "beta": self._fake("beta-acct")}
+        result = self._invoke(monkeypatch, fakes, "@1.1050\n@1.0970\ny\n\n\n")
+        assert result.exit_code == 0, result.output
+        for fake in fakes.values():
+            assert fake.tp_attached == "1.10500"
+            assert fake.sl_attached == "1.09700"
+
     def test_invalid_retry_choice_then_retry_succeeds(
         self, multi_db: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -2683,6 +3145,33 @@ class TestTradeMultiOpposite:
         # its entry — mirrored around each account's own entry price.
         assert Decimal(alpha.tp_attached) > Decimal("1.10010")
         assert Decimal(beta.tp_attached) < Decimal("1.09990")
+
+    def test_exact_price_rejected_with_opposite(
+        self, multi_db: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """One price can't be a TP for both a long and a short, so @price is
+        refused (and not offered) when the group has --opposite accounts."""
+        fakes = {"alpha": self._fake("alpha-acct"), "beta": self._fake("beta-acct")}
+        # @price TP refused, then 50 pips; @price SL refused, then skip (no
+        # ATR candles here, so Enter skips the SL).
+        result = self._invoke(
+            monkeypatch,
+            fakes,
+            "@1.1050\n50\n@1.0970\n\n",
+            [
+                "trade",
+                "EUR_USD",
+                "long",
+                "--multi",
+                "grp",
+                "--opposite",
+                "beta",
+                "--dry-run",
+            ],
+        )
+        assert result.exit_code == 0, result.output
+        assert result.output.count("an exact price can't be used with --opposite") == 2
+        assert "@price" not in result.output
 
 
 class TestTradeMultiTrail:

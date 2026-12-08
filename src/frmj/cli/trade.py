@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 from decimal import Decimal
+from typing import NoReturn
 
 import typer
 
@@ -32,11 +33,17 @@ from frmj.cli._completion import (
 )
 from frmj.cli._display import _color_financing_pct, _daily_financing_home, _pl_str
 from frmj.cli._trade_helpers import (
+    _DECLINE_WORDS,
+    ExactPriceCheck,
     _display_daily_atr,
     _display_exits,
     _display_risk_reward,
     _display_trail,
     _fmt_multiple,
+    _parse_exit,
+    _parse_limit_price,
+    _parse_stop_loss,
+    _parse_trailing_stop,
     _prompt_limit_price,
     _prompt_retry_save_abort,
     _prompt_stop_loss,
@@ -44,7 +51,7 @@ from frmj.cli._trade_helpers import (
     _prompt_trailing_stop,
 )
 from frmj.cli._trade_multi import _trade_multi_account
-from frmj.cli.journal import _attach_tags
+from frmj.cli.journal import _attach_tags, _complete_tag
 from frmj.domain.pricing import (
     TrailingStopLevels,
     atr_pips,
@@ -131,6 +138,17 @@ def _resolve_draft_account(conn: sqlite3.Connection, plan: dict) -> str | None:
     )
 
 
+def _option_error(conn: sqlite3.Connection, option: str, exc: ValueError) -> NoReturn:
+    """Report an unusable *option* value and exit 1 before any order is placed.
+
+    The prompts re-ask on bad input; an option can't, so the whole command
+    stops instead.
+    """
+    typer.echo(f"Error: {option}: {exc}.", err=True)
+    conn.close()
+    raise typer.Exit(1)
+
+
 @app.command()
 def trade(
     instrument: str | None = typer.Argument(
@@ -197,9 +215,112 @@ def trade(
         "moves behind the price as the trade goes your way. Can be combined "
         "with a fixed stop-loss; whichever triggers first closes the trade.",
     ),
+    tp: str | None = typer.Option(
+        None,
+        "--tp",
+        metavar="VALUE",
+        help="Take-profit, instead of prompting: pips (50), return on margin "
+        "(10%), an exact price (@1.0950), or none.",
+    ),
+    sl: str | None = typer.Option(
+        None,
+        "--sl",
+        metavar="VALUE",
+        help="Stop-loss, instead of prompting: pips (30), return on margin "
+        "(5%), an exact price (@1.0850), a daily-ATR multiple (2x), or none.",
+    ),
+    entry: str | None = typer.Option(
+        None,
+        "--entry",
+        "-e",
+        metavar="VALUE",
+        help="Limit entry, instead of prompting; implies --limit. Pips better "
+        "than the market (15), an exact price (@1.0950), or a percent of the "
+        "current price (0.5%).",
+    ),
+    tstop: str | None = typer.Option(
+        None,
+        "--tstop",
+        metavar="PIPS",
+        help="Trailing stop in pips, instead of prompting; implies --trail.",
+    ),
+    yes: bool = typer.Option(
+        False,
+        "--yes",
+        "-y",
+        help="Ask nothing: place the order without confirming, and take any "
+        "take-profit, stop-loss, trailing stop, note, or tags not given as an "
+        "option as none (no ATR default stop). Correlation warnings are shown "
+        "but don't stop the order. If placing it fails, the plan is saved for "
+        "--resume and the command exits 1.",
+    ),
+    note: str | None = typer.Option(
+        None,
+        "--note",
+        "-n",
+        help="Entry note, instead of prompting for one after the order.",
+    ),
+    tags: list[str] | None = typer.Option(
+        None,
+        "--tag",
+        help="Tag for the entry, instead of prompting. Repeat for more tags.",
+        autocompletion=_complete_tag,
+    ),
 ) -> None:
     """Plan and (optionally) execute a trade."""
     # --- Validate argument combinations --------------------------------------
+    # The options that answer a planning prompt in advance, by name, for the
+    # combinations that can't use them.
+    given_answers = [
+        name
+        for name, value in (
+            ("--tp", tp),
+            ("--sl", sl),
+            ("--entry", entry),
+            ("--tstop", tstop),
+        )
+        if value is not None
+    ]
+    if resume and given_answers:
+        typer.echo(
+            f"Error: {', '.join(given_answers)} not used with --resume "
+            "(the saved plan records its exits and entry).",
+            err=True,
+        )
+        raise typer.Exit(1)
+    # Every option that skips a prompt; none is wired into --multi yet.
+    prompt_skippers = given_answers + [
+        name
+        for name, given in (
+            ("--yes", yes),
+            ("--note", note is not None),
+            ("--tag", bool(tags)),
+        )
+        if given
+    ]
+    if multi is not None and prompt_skippers:
+        typer.echo(
+            f"Error: {', '.join(prompt_skippers)} not supported with --multi.",
+            err=True,
+        )
+        raise typer.Exit(1)
+    # --yes has no prompt to fall back on, and "none" isn't an answer for a
+    # limit entry or a trailing stop that was asked for, so they must be given.
+    if yes and limit and entry is None:
+        typer.echo(
+            "Error: --limit with --yes needs the entry: --entry VALUE.", err=True
+        )
+        raise typer.Exit(1)
+    if yes and trail and tstop is None:
+        typer.echo(
+            "Error: --trail with --yes needs the distance: --tstop PIPS.", err=True
+        )
+        raise typer.Exit(1)
+    # An entry price only makes sense for a limit order, and a trailing-stop
+    # distance only with a trailing stop, so each turns its flag on.
+    limit = limit or entry is not None
+    trail = trail or tstop is not None
+
     if resume:
         if instrument is not None or direction_str is not None:
             typer.echo(
@@ -379,7 +500,7 @@ def trade(
             typer.echo(f"  Trailing stop: {trail_pips:.1f} pips")
         typer.echo("")
 
-        if not typer.confirm("Place order?", default=False):
+        if not yes and not typer.confirm("Place order?", default=False):
             typer.echo("Cancelled.")
             conn.close()
             return
@@ -450,7 +571,12 @@ def trade(
         # Correlated-exposure warnings must be explicitly acknowledged rather
         # than scrolling past unread — HARD_BLOCK already aborted above via
         # CorrelatedPositionForbidden, so reaching here means warning_only.
-        if correlation_warnings and not typer.confirm("Proceed anyway?", default=False):
+        # --yes is that acknowledgement, given in advance.
+        if (
+            correlation_warnings
+            and not yes
+            and not typer.confirm("Proceed anyway?", default=False)
+        ):
             typer.echo("Order cancelled.")
             conn.close()
             raise typer.Exit(0)
@@ -458,7 +584,13 @@ def trade(
         # A limit order enters at the price the user picks; TP/SL, R:R, and
         # financing below are all computed from it. Unit sizing above still
         # used today's conversion rates, which is what the order is sized at.
-        if limit:
+        if entry is not None:
+            try:
+                limit_price = _parse_limit_price(entry, direction, spec, quote)
+            except ValueError as exc:
+                _option_error(conn, "--entry", exc)
+            entry_price = limit_price
+        elif limit:
             typer.echo(f"Market: bid {quote.bid} / ask {quote.ask}")
             limit_price = _prompt_limit_price(direction, spec, quote)
             entry_price = limit_price
@@ -522,13 +654,60 @@ def trade(
         typer.echo("")
 
         # TP/SL prompts (the SL defaults to the ATR multiple when the ATR is
-        # known), then the trailing stop when --trail was given.
-        tp_spec = _prompt_tpsl("Take-profit")
-        sl_spec, sl_atr_multiple = _prompt_stop_loss(
-            "Stop-loss  ", daily_atr_pips, atr_config.sl_multiple
+        # known), then the trailing stop when --trail was given. An @price
+        # exit is checked against this entry (the limit price with --limit).
+        # Each given as an option is used as is, with no prompt; a bad
+        # option value stops the command.
+        price_check = ExactPriceCheck(
+            entry_price=entry_price, direction=direction, spec=spec
         )
+        if tp is not None:
+            try:
+                tp_spec = (
+                    None
+                    if tp.strip().lower() in _DECLINE_WORDS
+                    else _parse_exit(tp, take_profit=True, price_check=price_check)
+                )
+            except ValueError as exc:
+                _option_error(conn, "--tp", exc)
+        elif yes:
+            tp_spec = None
+        else:
+            tp_spec = _prompt_tpsl(
+                "Take-profit", take_profit=True, price_check=price_check
+            )
+        if sl is not None:
+            try:
+                sl_spec, sl_atr_multiple = _parse_stop_loss(
+                    sl, daily_atr_pips, price_check=price_check
+                )
+            except ValueError as exc:
+                _option_error(conn, "--sl", exc)
+        elif yes:
+            # Not given means no stop: --yes never applies the ATR default.
+            sl_spec, sl_atr_multiple = None, None
+        else:
+            sl_spec, sl_atr_multiple = _prompt_stop_loss(
+                "Stop-loss  ",
+                daily_atr_pips,
+                atr_config.sl_multiple,
+                price_check=price_check,
+            )
         trail_levels: TrailingStopLevels | None = None
-        if trail:
+        if tstop is not None:
+            try:
+                trail_levels = _parse_trailing_stop(
+                    tstop,
+                    entry_price=entry_price,
+                    units=units_calc.units,
+                    direction=direction,
+                    spec=spec,
+                    quote=quote,
+                    margin_used=units_calc.margin_used,
+                )
+            except ValueError as exc:
+                _option_error(conn, "--tstop", exc)
+        elif trail:
             trail_levels = _prompt_trailing_stop(
                 entry_price=entry_price,
                 units=units_calc.units,
@@ -562,8 +741,8 @@ def trade(
             conn.close()
             return
 
-        # Confirm
-        while True:
+        # Confirm, unless --yes already did.
+        while not yes:
             answer = typer.prompt("Confirm order? [y/N/e=edit]").strip().lower()
             if answer in ("n", ""):
                 typer.echo("Order cancelled.")
@@ -572,9 +751,14 @@ def trade(
             if answer == "y":
                 break
             if answer == "e":
-                tp_spec = _prompt_tpsl("Take-profit (new)")
+                tp_spec = _prompt_tpsl(
+                    "Take-profit (new)", take_profit=True, price_check=price_check
+                )
                 sl_spec, sl_atr_multiple = _prompt_stop_loss(
-                    "Stop-loss   (new)", daily_atr_pips, atr_config.sl_multiple
+                    "Stop-loss   (new)",
+                    daily_atr_pips,
+                    atr_config.sl_multiple,
+                    price_check=price_check,
                 )
                 if trail:
                     trail_levels = _prompt_trailing_stop(
@@ -664,7 +848,9 @@ def trade(
         except Exception as exc:
             typer.echo(f"Error placing order: {exc}", err=True)
 
-        action = _prompt_retry_save_abort()
+        # With --yes nobody is there to choose, and retrying blindly risks a
+        # double fill after a timeout, so the plan is saved instead.
+        action = "s" if yes else _prompt_retry_save_abort()
         if action == "r":
             continue
         elif action == "s":
@@ -701,6 +887,10 @@ def trade(
             typer.echo(f"Plan saved to {plan_path}.")
             typer.echo("Resume later with:  frmj trade --resume")
             conn.close()
+            # No order was placed (as far as we know), which a script needs
+            # to be able to tell from success.
+            if yes:
+                raise typer.Exit(1)
             return
         else:  # "a"
             typer.echo("Order aborted.")
@@ -734,7 +924,9 @@ def trade(
         )
         journal_oanda_id = fill.transaction_id
 
-    _prompt_note_and_tags(conn, client.account_id, journal_oanda_id)
+    _record_note_and_tags(
+        conn, client.account_id, journal_oanda_id, note=note, tags=tags, ask=not yes
+    )
     conn.close()
 
 
@@ -890,12 +1082,23 @@ def _report_market_fill(
         )
 
 
-def _prompt_note_and_tags(
-    conn: sqlite3.Connection, account_id: str, journal_oanda_id: str
+def _record_note_and_tags(
+    conn: sqlite3.Connection,
+    account_id: str,
+    journal_oanda_id: str,
+    *,
+    note: str | None,
+    tags: list[str] | None,
+    ask: bool,
 ) -> None:
-    """Prompt for an optional entry note and tags and attach them to the
-    transaction *journal_oanda_id* (a fill, or a pending limit order's
-    LIMIT_ORDER transaction).
+    """Attach an optional entry note and tags to the transaction
+    *journal_oanda_id* (a fill, or a pending limit order's LIMIT_ORDER
+    transaction).
+
+    *note* / *tags* come from ``--note`` / ``--tag``; each one not given is
+    prompted for when *ask* is true, and is none otherwise (``--yes``). A
+    ``--tag`` value may hold several space-separated tags, as the prompt
+    does.
 
     If that transaction isn't in the local DB yet (post-order sync failed),
     nothing is saved and the user is told how to add them later.
@@ -903,7 +1106,13 @@ def _prompt_note_and_tags(
     # Resolve the transaction's synthetic DB id once; used for note and tags.
     txn_id = queries.get_transaction_id(conn, journal_oanda_id, account_id)
 
-    note_text = typer.prompt("Add a note (Enter to skip)", default="").strip()
+    # Option first, then the prompt, then nothing.
+    if note is not None:
+        note_text = note.strip()
+    elif ask:
+        note_text = typer.prompt("Add a note (Enter to skip)", default="").strip()
+    else:
+        note_text = ""
     if note_text:
         if txn_id is not None:
             queries.add_note(conn, txn_id, note_text)
@@ -915,7 +1124,15 @@ def _prompt_note_and_tags(
                 err=True,
             )
 
-    tags_raw = typer.prompt("Tags (space-separated, Enter to skip)", default="").strip()
+    # Joined so that '--tag "a b"' splits the same way the prompt's input does.
+    if tags:
+        tags_raw = " ".join(tags).strip()
+    elif ask:
+        tags_raw = typer.prompt(
+            "Tags (space-separated, Enter to skip)", default=""
+        ).strip()
+    else:
+        tags_raw = ""
     if tags_raw and txn_id is not None:
         attached = _attach_tags(conn, txn_id, tags_raw.split())
         label = "tag" if attached == 1 else "tags"
