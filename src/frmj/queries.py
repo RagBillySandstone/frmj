@@ -62,6 +62,42 @@ def get_transaction_id(
     return ids[0] if ids else None
 
 
+def get_transaction(
+    conn: sqlite3.Connection, oanda_id: str, account_id: str
+) -> sqlite3.Row | None:
+    """Return *oanda_id* in *account_id* (``type`` and ``raw_json``), or
+    ``None`` if it hasn't been synced.
+
+    A trade's ID is the ID of the fill that opened it, so this also finds a
+    trade's opening fill from the ``tradeID`` on its TP/SL orders.
+    """
+    return conn.execute(
+        "SELECT type, raw_json FROM transactions WHERE account_id = ? AND oanda_id = ?",
+        (account_id, oanda_id),
+    ).fetchone()
+
+
+def get_order_fill_json(
+    conn: sqlite3.Connection, order_id: str, account_id: str
+) -> str | None:
+    """Return the raw JSON of the ``ORDER_FILL`` that filled order *order_id*
+    in *account_id*, or ``None`` if it hasn't filled (or isn't synced).
+
+    The fill names its order in its JSON only (``orderID``), so this scans
+    the account's fills; that's cheap for a journal page of lookups.
+    """
+    row = conn.execute(
+        """
+        SELECT raw_json FROM transactions
+        WHERE account_id = ? AND type = 'ORDER_FILL'
+          AND json_extract(raw_json, '$.orderID') = ?
+        LIMIT 1
+        """,
+        (account_id, order_id),
+    ).fetchone()
+    return row[0] if row else None
+
+
 # ---------------------------------------------------------------------------
 # Notes and tags
 # ---------------------------------------------------------------------------
@@ -441,13 +477,13 @@ def list_transactions_after(
 ) -> list[sqlite3.Row]:
     """
     Return *account_id*'s transactions with an Oanda ID numerically greater
-    than *after_oanda_id* (``id``, ``oanda_id``, ``type``, ``time``,
-    ``raw_json``), oldest first: the rows a sync just added after that
-    cursor.
+    than *after_oanda_id* (``id``, ``oanda_id``, ``account_id``, ``type``,
+    ``time``, ``raw_json``), oldest first: the rows a sync just added after
+    that cursor.
     """
     return conn.execute(
         """
-        SELECT id, oanda_id, type, time, raw_json
+        SELECT id, oanda_id, account_id, type, time, raw_json
         FROM transactions
         WHERE account_id = ?
           AND CAST(oanda_id AS INTEGER) > CAST(? AS INTEGER)

@@ -14,6 +14,7 @@ from decimal import Decimal
 
 import typer
 
+from frmj import queries
 from frmj.accounts import resolve_account
 from frmj.domain.pricing import pip_size
 from frmj.domain.sizing import InstrumentSpec, PriceQuote
@@ -143,23 +144,199 @@ _MANUAL_CLOSE_REASONS = frozenset(
 )
 
 
+#: Short labels for the exit orders Oanda attaches to a trade, matching the
+#: labels a closing ORDER_FILL gets from the exit that closed it.
+_EXIT_ORDER_LABELS: dict[str, str] = {
+    "TAKE_PROFIT_ORDER": "TP",
+    "STOP_LOSS_ORDER": "SL",
+    "GUARANTEED_STOP_LOSS_ORDER": "GSL",
+    "TRAILING_STOP_LOSS_ORDER": "TS",
+}
+
+#: The ``...OnFill`` exits an entry order may carry, with their labels.
+_ON_FILL_EXITS: tuple[tuple[str, str], ...] = (
+    ("takeProfitOnFill", "TP"),
+    ("stopLossOnFill", "SL"),
+    ("guaranteedStopLossOnFill", "GSL"),
+    ("trailingStopLossOnFill", "TS"),
+)
+
+
 def _display_transaction(
-    txn: sqlite3.Row, account_label: str | None = None, id_width: int = 0
+    txn: sqlite3.Row,
+    account_label: str | None = None,
+    id_width: int = 0,
+    conn: sqlite3.Connection | None = None,
 ) -> None:
     """Print one transaction for the journal; see ``_format_transaction``."""
-    for line in _format_transaction(txn, account_label, id_width):
+    for line in _format_transaction(txn, account_label, id_width, conn):
         typer.echo(line)
 
 
+def _related_json(
+    conn: sqlite3.Connection | None, account_id: str | None, oanda_id: object
+) -> dict | None:
+    """Return the parsed JSON of transaction *oanda_id* in *account_id*.
+
+    ``None`` when there's no connection or account to look in, no ID, or
+    the transaction isn't in the local ledger. The row's ``type`` column
+    fills in ``"type"`` should the JSON lack it.
+    """
+    if conn is None or account_id is None or not oanda_id:
+        return None
+    row = queries.get_transaction(conn, str(oanda_id), account_id)
+    if row is None:
+        return None
+    data = json.loads(row["raw_json"])
+    data.setdefault("type", row["type"])
+    return data
+
+
+def _instrument_of(
+    data: dict, conn: sqlite3.Connection | None, account_id: str | None
+) -> str:
+    """Return the instrument transaction *data* concerns, or ``""``.
+
+    Most order and fill transactions name it directly. A trade's exit
+    orders (TP/SL/trailing stop) name only the trade, so it's taken from
+    the fill that opened that trade; an ``ORDER_CANCEL`` names only the
+    order, so it's taken from that order (or, for an exit order, its
+    trade). Lookups need *conn*; without it only direct names are found.
+    """
+    if data.get("instrument"):
+        return str(data["instrument"])
+    # Exit orders (and other trade-level events) carry the trade's ID, which
+    # is also the ID of the fill that opened it.
+    trade_fill = _related_json(conn, account_id, data.get("tradeID"))
+    if trade_fill is not None and trade_fill.get("instrument"):
+        return str(trade_fill["instrument"])
+    # A cancel names its order; that order names the instrument or a trade.
+    # Only one hop: the cancelled order is never itself a cancel.
+    if data.get("type") == "ORDER_CANCEL":
+        order = _related_json(conn, account_id, data.get("orderID"))
+        if order is not None:
+            return _instrument_of(order, conn, account_id)
+    return ""
+
+
+#: Most instruments a daily-financing line names before summarising the
+#: rest as "+N", so a many-position account's line still fits 80 columns.
+_MAX_FINANCED_SHOWN = 3
+
+
+def _financed_instruments(data: dict) -> str:
+    """Return the instruments a ``DAILY_FINANCING`` parent covers, or ``""``.
+
+    Oanda lists each financed instrument under ``positionFinancings``.
+    E.g. ``"AUD_USD, NZD_CAD"`` or ``"AUD_USD, EUR_USD, GBP_USD +2"``.
+    """
+    names = [
+        str(pf["instrument"])
+        for pf in data.get("positionFinancings") or []
+        if isinstance(pf, dict) and pf.get("instrument")
+    ]
+    shown = ", ".join(names[:_MAX_FINANCED_SHOWN])
+    hidden = len(names) - _MAX_FINANCED_SHOWN
+    return f"{shown} +{hidden}" if hidden > 0 else shown
+
+
+def _describe_exit_order(order_type: str, data: dict) -> str:
+    """Return a trade exit order as ``TP @ PRICE`` or ``TS DISTANCE behind``.
+
+    A trailing stop has no fixed price, only the distance it trails by
+    (in price units, as Oanda reports it).
+    """
+    label = _EXIT_ORDER_LABELS[order_type]
+    if data.get("price"):
+        return f"{label} @ {data['price']}"
+    if data.get("distance"):
+        return f"{label} {data['distance']} behind"
+    return label
+
+
+def _describe_order(
+    data: dict, conn: sqlite3.Connection | None, account_id: str | None
+) -> str:
+    """Return an entry or close order's side, size, and price level.
+
+    E.g. ``BUY 1,000 units @ 1.08542  TP 1.09000  close #119``. A market
+    order has no price of its own, so the price shown is the one it filled
+    at (when its fill has been synced). Pending entry orders (limit, stop,
+    market-if-touched) show their order price. Any exits to attach on fill
+    follow, then what a closing order closes.
+    """
+    # "parts" read as one phrase (side, size, price); "extras" follow it,
+    # each set off by two spaces like the P/L on a fill line.
+    parts: list[str] = []
+    extras: list[str] = []
+
+    # Side and size. A rejected closeout may have no numeric units.
+    try:
+        units = int(Decimal(str(data["units"])))
+        side = "BUY" if units >= 0 else "SELL"
+        parts.append(f"{side} {abs(units):,} units")
+    except (KeyError, ArithmeticError, ValueError):
+        pass
+
+    # Price level: the order's own price, else (market orders) the fill's.
+    price = data.get("price")
+    if not price and data.get("type") == "MARKET_ORDER":
+        fill_raw = (
+            queries.get_order_fill_json(conn, str(data["id"]), account_id)
+            if conn is not None and account_id is not None and data.get("id")
+            else None
+        )
+        if fill_raw:
+            price = json.loads(fill_raw).get("price")
+    if price:
+        parts.append(f"@ {price}")
+
+    # Exits requested with the order, applied when it fills.
+    for key, label in _ON_FILL_EXITS:
+        exit_spec = data.get(key)
+        if isinstance(exit_spec, dict):
+            if exit_spec.get("price"):
+                extras.append(f"{label} {exit_spec['price']}")
+            elif exit_spec.get("distance"):
+                extras.append(f"{label} {exit_spec['distance']} behind")
+
+    # What a closing order closes: one trade, or a whole position.
+    trade_close = data.get("tradeClose")
+    if isinstance(trade_close, dict) and trade_close.get("tradeID"):
+        extras.append(f"close #{trade_close['tradeID']}")
+    elif data.get("longPositionCloseout") or data.get("shortPositionCloseout"):
+        extras.append("close position")
+
+    return "  ".join([" ".join(parts), *extras]).strip()
+
+
 def _format_transaction(
-    txn: sqlite3.Row, account_label: str | None = None, id_width: int = 0
+    txn: sqlite3.Row,
+    account_label: str | None = None,
+    id_width: int = 0,
+    conn: sqlite3.Connection | None = None,
 ) -> list[str]:
     """Return one transaction's journal lines: a header plus any details.
 
     The header is ``#ID  TIME  [ACCOUNT  ]TYPE`` — short enough to fit an
-    80-column terminal.  Fills and financing rows add one indented detail
-    line beneath it (instrument, direction, units, price, and any P/L or
-    financing amount); other transaction types are header-only.
+    80-column terminal.  Every transaction tied to an instrument adds one
+    indented detail line beneath it, starting with the instrument:
+
+    * fills: direction, units, fill price, and any P/L;
+    * market and pending entry orders: side, units, and price level (a
+      market order's fill price), plus any TP/SL to attach on fill;
+    * TP/SL/trailing-stop orders: the price (or trailing distance) and the
+      trade they guard;
+    * order cancels: the cancelled order, described the same way;
+    * daily financing: the instrument(s) and the amount.
+
+    Account-level transactions (funding, margin calls, account creation)
+    have no instrument and stay header-only.
+
+    *conn*, when given, is used to look up related transactions in the
+    local ledger: the instrument of an exit order's trade or a cancelled
+    order, and a market order's fill price. Without it only what the
+    transaction's own JSON holds is shown.
 
     *account_label*, when given, is printed after the time so rows from
     different accounts can be told apart (used by ``frmj journal
@@ -168,9 +345,12 @@ def _format_transaction(
     time column lines up when IDs in one listing differ in length.
     """
     time_short = _to_local_str(txn["time"])
+    txn_type = txn["type"]
+    # Rows from every caller carry account_id; guard for older row shapes.
+    account_id = txn["account_id"] if "account_id" in txn.keys() else None
 
     detail = ""
-    if txn["type"] == "ORDER_FILL":
+    if txn_type == "ORDER_FILL":
         try:
             data = json.loads(txn["raw_json"])
             instrument = data.get("instrument", "")
@@ -200,18 +380,51 @@ def _format_transaction(
         except Exception:
             pass
 
-    elif txn["type"] == "DAILY_FINANCING":
+    elif txn_type == "DAILY_FINANCING":
         try:
             data = json.loads(txn["raw_json"])
             # Parent has "financing"; per-instrument children have "amount".
             raw_amount = data.get("amount") or data.get("financing") or "0"
             amount_val = Decimal(raw_amount)
-            instrument = data.get("instrument", "")
+            instrument = data.get("instrument", "") or _financed_instruments(data)
             prefix = f"{instrument}  " if instrument else ""
             if amount_val != 0:
                 detail = f"{prefix}Financing {_color_pl(amount_val)}"
             else:
                 detail = instrument
+        except Exception:
+            pass
+
+    else:
+        # Orders, exit orders, cancels, rejects, and trade-level events:
+        # instrument first, then the price level where the type has one.
+        try:
+            data = json.loads(txn["raw_json"])
+            # The row's columns are authoritative for its own ID and type.
+            data.setdefault("id", txn["oanda_id"])
+            data.setdefault("type", txn_type)
+            instrument = _instrument_of(data, conn, account_id)
+            if txn_type in _EXIT_ORDER_LABELS:
+                what = _describe_exit_order(txn_type, data)
+                if data.get("tradeID"):
+                    what += f"  trade #{data['tradeID']}"
+            elif txn_type == "ORDER_CANCEL":
+                # Describe the order that was cancelled, if it's synced.
+                order = _related_json(conn, account_id, data.get("orderID"))
+                order_type = order.get("type", "") if order else ""
+                if order_type in _EXIT_ORDER_LABELS:
+                    what = _describe_exit_order(order_type, order or {})
+                elif order is not None:
+                    what = _describe_order(order, conn, account_id)
+                else:
+                    what = ""
+                if data.get("orderID"):
+                    what = f"{what}  order #{data['orderID']}".strip()
+            else:
+                what = _describe_order(data, conn, account_id)
+            # Account-level events have neither; they stay header-only.
+            if instrument or what:
+                detail = f"{instrument} {what}".strip()
         except Exception:
             pass
 

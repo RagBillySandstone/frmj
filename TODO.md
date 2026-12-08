@@ -34,6 +34,10 @@ Unlike the REST API's ORDER_FILL transactions, the Oanda Hub CSV export never st
 
 `frmj book orders|positions` writes one snapshot at a time (latest or `--at`). Charting the books over time in the analytics stack needs a range: one request per 20-minute snapshot between `--from` and `--to`, appended to a single CSV (it already carries `time` on every row). Oanda always sends the whole book, about 520 KB for an order book and 46 KB for a position book, and takes ~100 ms per request, so a week of EUR_USD order books is ~500 requests (~50 s); a year is ~26,000. Decide whether to throttle, how to report a missing snapshot mid-range (Oanda 404s it; skip and warn, or stop), and whether to resume an interrupted export. The analytics stack stores the result, not frmj.
 
+### 18. `journal --instrument` misses exit orders and cancels
+
+`frmj journal` now shows the instrument on TP/SL/trailing-stop orders and `ORDER_CANCEL` rows by looking up the trade's opening fill (or the cancelled order), but the `--instrument` filter (`queries._transaction_filter_sql`) still matches only `json_extract(raw_json, '$.instrument')`, which those rows lack. So `journal -i EUR_USD` drops a trade's exit orders and cancels. Extend the filter to follow `tradeID` → opening fill and `orderID` → order (or store a resolved instrument column at sync time); `export --instrument` shares the same filter.
+
 ### 19. `trade --multi` with the no-dialog options
 
 `frmj trade` can be entered without prompts (`--tp`, `--sl`, `--entry`, `--tstop`, `--note`, `--tag`, `--yes`), but only for a single account: `--multi` refuses them. The group flow has its own prompts (shared TP/SL and trailing stop, correlation acknowledgement, one confirmation, per-account `[R]etry / [S]kip`, note and tags) in `_trade_multi.py`. Wiring the options in means deciding what `--yes` does when one account's order fails (skip it and exit 1 at the end?), and refusing `@price` with `--opposite` accounts as the prompt does. `--entry` also depends on `--limit` with `--multi` (#13).

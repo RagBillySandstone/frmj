@@ -131,7 +131,15 @@ frmj financing --quiet
 
 Display recent transactions with any attached notes and tags. Auto-syncs before displaying: the account given with `--account`, otherwise the active account; with `--all-accounts` (or no active account), every configured account is synced, each line naming its account. If an account's sync fails, a warning is printed and its local data is shown anyway. Only the active account's transactions are shown unless `--account NAME` or `--all-accounts` is given (not both); with no active account configured, every account is shown.
 
-Each transaction starts with a header line — `#ID  TIME  TYPE` (plus the account name with `--all-accounts`). Fills and financing add an indented line with the instrument, direction, units, price, and any P/L or financing amount; a fill's trade plan, notes, and tags follow on their own indented lines, wrapped to the terminal width. Other transaction types are a single line. Transactions within two seconds of each other in the same account (a trade's market order, fill, and TP/SL orders) are grouped together, with a blank line between groups.
+Each transaction starts with a header line — `#ID  TIME  TYPE` (plus the account name with `--all-accounts`). Every transaction tied to an instrument adds an indented line that starts with the instrument, followed by its price level:
+
+- **Fills** (`ORDER_FILL`): direction, units, fill price, and any P/L.
+- **Market and entry orders** (`MARKET_ORDER`, `LIMIT_ORDER`, …): side, units, and price. A market order has no price of its own, so the price it filled at is shown. Any TP/SL sent with the order follows, and a closing order names the trade it closed (`close #119`).
+- **TP/SL/trailing-stop orders**: the price (or trailing distance) and the trade it guards, e.g. `EUR_USD TP @ 1.07900  trade #11`. Oanda records only the trade here, so the instrument comes from that trade's opening fill.
+- **Order cancels** (`ORDER_CANCEL`): the cancelled order, described the same way, e.g. `EUR_USD TP @ 1.08000  order #12`.
+- **Daily financing**: the financed instruments (the first three, then `+N`) and the amount.
+
+The instrument is left out when the related transaction isn't in the local database. Account-level transactions, such as funding and margin calls, are a single line. A fill's trade plan, notes, and tags follow on their own indented lines, wrapped to the terminal width. Transactions within two seconds of each other in the same account (a trade's market order, fill, and TP/SL orders) are grouped together, with a blank line between groups.
 
 ```sh
 frmj journal                          # last 20 transactions

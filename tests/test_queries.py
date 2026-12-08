@@ -77,6 +77,25 @@ class TestTransactionLookup:
         assert queries.get_transaction_id(conn, "100", "acct-1") == txn
         assert queries.get_transaction_id(conn, "100", "acct-2") is None
 
+    def test_get_transaction_scoped_to_account(self, conn: sqlite3.Connection) -> None:
+        _add_txn(conn, "100", "acct-1", raw_json='{"instrument":"EUR_USD"}')
+        _add_txn(conn, "100", "acct-2", raw_json='{"instrument":"GBP_USD"}')
+        row = queries.get_transaction(conn, "100", "acct-1")
+        assert row is not None
+        assert row["type"] == "ORDER_FILL" and "EUR_USD" in row["raw_json"]
+        assert queries.get_transaction(conn, "999", "acct-1") is None
+
+    def test_get_order_fill_json_finds_the_fill_for_an_order(
+        self, conn: sqlite3.Connection
+    ) -> None:
+        """The fill is matched on its JSON orderID, within the account only."""
+        _add_txn(conn, "10", txn_type="MARKET_ORDER")
+        _add_txn(conn, "11", raw_json='{"orderID":"10","price":"1.1"}')
+        _add_txn(conn, "11", "acct-2", raw_json='{"orderID":"10","price":"9.9"}')
+        fill = queries.get_order_fill_json(conn, "10", "acct-1")
+        assert fill is not None and '"1.1"' in fill
+        assert queries.get_order_fill_json(conn, "99", "acct-1") is None
+
 
 # ---------------------------------------------------------------------------
 # Notes and tags
